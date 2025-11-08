@@ -308,16 +308,46 @@ fn handle_create_project(
 
 fn workspace_ui(
     mut contexts: EguiContexts,
-    session: Res<ProjectSession>,
+    mut session: ResMut<ProjectSession>,
     mut next_state: ResMut<NextState<UiState>>,
+    mut open_events: EventWriter<OpenProjectRequest>,
 ) {
     if session.current.is_none() {
         next_state.set(UiState::Welcome);
         return;
     }
 
-    let project = session.current.as_ref().unwrap();
+    let project = session.current.clone().unwrap();
     let ctx = contexts.ctx_mut();
+
+    egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+        egui::menu::bar(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Welcome Page").clicked() {
+                    next_state.set(UiState::Welcome);
+                    ui.close_menu();
+                }
+                if ui.button("Open Project…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                        open_events.send(OpenProjectRequest { path });
+                    }
+                    ui.close_menu();
+                }
+                if ui.button("Save").clicked() {
+                    session.status = Some(
+                        "Save iş akışı henüz hazır değil; ilerleyen sürümlerde eklenecek.".into(),
+                    );
+                    ui.close_menu();
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.button("Preferences").clicked() {
+                    session.status = Some("Preferences paneli yakında eklenecek.".into());
+                    ui.close_menu();
+                }
+            });
+        });
+    });
 
     egui::TopBottomPanel::top("workspace_header").show(ctx, |ui| {
         ui.horizontal(|ui| {
@@ -352,6 +382,16 @@ fn workspace_ui(
             ui.label(format!("Lithologies: {}", project.data.lithologies.len()));
 
             ui.add_space(12.0);
+            if ui.button("Plan Drillhole").clicked() {
+                session.status =
+                    Some("Drillhole planlama paneli henüz hazır değil; veri iş akışından sonra eklenecek."
+                        .into());
+            }
+            if ui.button("Add GIS Data").clicked() {
+                session.status =
+                    Some("GIS veri içe aktarma iş akışı planlama aşamasında.".into());
+            }
+            ui.add_space(8.0);
             if ui.button("← Back to Welcome").clicked() {
                 next_state.set(UiState::Welcome);
             }
@@ -362,9 +402,9 @@ fn workspace_ui(
         });
 
     egui::CentralPanel::default().show(ctx, |ui| {
-        ui.centered_and_justified(|ui| {
-            ui.label("Geospatial scene henüz hazırlanıyor. Sürükle-bırak entegrasyonu bu alanda yapılacak.");
-        });
+        ui.add_space(8.0);
+        ui.label("Demonstrasyon sahnesi yüklenmiş durumda; placeholder küp sahneyi temsil ediyor.");
+        ui.label("Sürükle-bırak ve kuyu görselleştirme iş akışları bu alanda devreye girecek.");
     });
 }
 

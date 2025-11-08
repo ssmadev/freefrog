@@ -3,11 +3,6 @@
 pub mod project;
 
 pub use project::{
-    create_project,
-    load_project,
-    Project,
-    ProjectData,
-    ProjectMetadata,
-    ProjectNode,
+    create_project, load_project, Project, ProjectData, ProjectMetadata, ProjectNode,
     ProjectNodeKind,
 };

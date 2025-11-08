@@ -136,7 +136,9 @@ where
 
     for path in entries {
         let file = File::open(&path)?;
-        let mut reader = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(file);
+        let mut reader = csv::ReaderBuilder::new()
+            .trim(csv::Trim::All)
+            .from_reader(file);
         for result in reader.deserialize() {
             let record: T = result?;
             records.push(record);
