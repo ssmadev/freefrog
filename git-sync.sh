@@ -23,7 +23,18 @@ if [ -z "$token" ]; then
   exit 1
 fi
 
-auth_header="$(printf "%s:%s" "$USERNAME" "$token" | base64)"
+askpass_script="$(mktemp)"
+trap 'rm -f "$askpass_script"' EXIT
+
+cat > "$askpass_script" <<EOF
+#!/usr/bin/env bash
+case "\$1" in
+  *[Uu]sername* ) printf '%s\n' "$USERNAME" ;;
+  *[Pp]assword* ) printf '%s\n' "$token" ;;
+  * ) exit 1 ;;
+esac
+EOF
+chmod +x "$askpass_script"
 
 git add -A
 
@@ -35,9 +46,9 @@ fi
 
 push_args=("$@")
 if [ ${#push_args[@]} -eq 0 ]; then
-  git -c http.extraheader="Authorization: Basic ${auth_header}" push
+  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass_script" git push
 else
-  git -c http.extraheader="Authorization: Basic ${auth_header}" push "${push_args[@]}"
+  GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$askpass_script" git push "${push_args[@]}"
 fi
 
-unset token auth_header
+unset token
