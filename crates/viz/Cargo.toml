@@ -1,0 +1,11 @@
+[package]
+name = "freefrog_viz"
+version = "0.1.0"
+edition = "2021"
+description = "Rendering systems and scene graph helpers for FreeFrog GEO"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = { workspace = true }
+bevy = { workspace = true }
+shared = { path = "../../shared" }

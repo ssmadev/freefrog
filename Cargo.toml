@@ -1,0 +1,37 @@
+[workspace]
+members = [
+    "app",
+    "crates/io",
+    "crates/geodata",
+    "crates/modeling",
+    "crates/viz",
+    "crates/ui",
+    "shared",
+]
+resolver = "2"
+
+[workspace.package]
+name = "freefrog_geo"
+edition = "2021"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+authors = ["FreeFrog GEO Contributors"]
+description = "FreeFrog GEO: code-first 3D drilling planning and geological modeling toolkit"
+
+[workspace.metadata]
+project = "FreeFrog GEO"
+
+[workspace.dependencies]
+anyhow = "1"
+bevy = "0.14.2"
+bevy_egui = "0.29"
+csv = "1"
+itertools = "0.13"
+log = "0.4"
+ordered-float = "3"
+rand = "0.8"
+rstar = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+rfd = "0.15"

@@ -1,0 +1,17 @@
+[package]
+name = "freefrog_io"
+version = "0.1.0"
+edition = "2021"
+description = "Data ingestion and project configuration loaders for FreeFrog GEO"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = { workspace = true }
+csv = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+shared = { path = "../../shared" }
+freefrog_geodata = { path = "../geodata" }
+
+[dev-dependencies]
+tempfile = "3"

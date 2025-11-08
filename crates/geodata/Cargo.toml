@@ -1,0 +1,11 @@
+[package]
+name = "freefrog_geodata"
+version = "0.1.0"
+edition = "2021"
+description = "Geological domain entities and spatial data structures"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+shared = { path = "../../shared" }

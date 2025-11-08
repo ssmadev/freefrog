@@ -1,0 +1,4 @@
+HOLE_ID,FROM,TO,CODE,DESCRIPTION
+DDH-001,0.0,12.5,OX,Oxidized zone
+DDH-001,12.5,40.0,SUL,Sulfide zone
+DDH-002,0.0,25.0,SED,Sedimentary host

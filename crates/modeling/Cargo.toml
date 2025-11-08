@@ -1,0 +1,12 @@
+[package]
+name = "freefrog_modeling"
+version = "0.1.0"
+edition = "2021"
+description = "Implicit modeling, voxel grids, and iso-surface generation"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+anyhow = { workspace = true }
+ordered-float = { workspace = true }
+rand = { workspace = true }
+shared = { path = "../../shared" }
