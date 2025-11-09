@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use directories::ProjectDirs;
+use egui::epaint::Hsva;
 use freefrog_io::project::{
     create_project, load_project, BoundingBox, Project, ProjectNode, ProjectNodeKind,
 };
@@ -8,6 +9,7 @@ use freefrog_viz::CameraController;
 use shared::FreeFrogError;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct FreeFrogUiPlugin;
 
@@ -47,10 +49,7 @@ impl ProjectSession {
 
             if let Ok(file) = File::open(&storage_path) {
                 if let Ok(recent) = serde_json::from_reader::<_, Vec<PathBuf>>(file) {
-                    session.recent = recent
-                        .into_iter()
-                        .filter(|path| path.exists())
-                        .collect();
+                    session.recent = recent.into_iter().filter(|path| path.exists()).collect();
                 }
             }
         }
@@ -87,10 +86,39 @@ impl ProjectSession {
 #[derive(Resource, Default)]
 struct NewProjectWizard {
     open: bool,
-    name: String,
     project_dir: Option<PathBuf>,
     license_path: Option<PathBuf>,
     error: Option<String>,
+}
+
+impl NewProjectWizard {
+    fn clear(&mut self) {
+        self.open = false;
+        self.project_dir = None;
+        self.license_path = None;
+        self.error = None;
+    }
+
+    fn derived_name(&self) -> Option<String> {
+        self.project_dir.as_ref().and_then(|dir| {
+            dir.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+    }
+
+    fn project_dir_display(&self) -> String {
+        self.project_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Select a folder...".to_string())
+    }
+
+    fn license_display(&self) -> String {
+        self.license_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "Select a licence polygon...".to_string())
+    }
 }
 
 #[derive(Event)]
@@ -158,16 +186,43 @@ fn splash_ui(mut contexts: EguiContexts) {
     let Some(ctx) = contexts.try_ctx_mut() else {
         return;
     };
+
     egui::CentralPanel::default()
-        .frame(egui::Frame::none())
+        .frame(
+            egui::Frame::none()
+                .fill(egui::Color32::from_rgb(14, 22, 32))
+                .inner_margin(egui::Margin::symmetric(24.0, 32.0)),
+        )
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(100.0);
-                ui.heading("FreeFrog GEO");
-                ui.add_space(12.0);
-                ui.label("Open-source drilling planning and geological modelling toolkit.");
+                ui.add_space(64.0);
+                let title = egui::RichText::new("FreeFrog GEO")
+                    .size(42.0)
+                    .color(egui::Color32::from_rgb(184, 223, 255));
+                ui.label(title);
+
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Open-source drilling planning & geological modelling toolkit",
+                    )
+                    .size(18.0)
+                    .color(egui::Color32::from_rgb(126, 169, 210)),
+                );
+
                 ui.add_space(24.0);
-                ui.label("Crafted in Rust with Bevy, inspired by the spirit of QGIS.");
+                ui.label(
+                    egui::RichText::new(format!("Version {VERSION}"))
+                        .size(16.0)
+                        .color(egui::Color32::from_rgb(102, 137, 170)),
+                );
+
+                ui.add_space(48.0);
+                ui.label(
+                    egui::RichText::new("Crafted by Yağız Gül ∙ GEOSEEK × SSMA")
+                        .size(14.0)
+                        .color(egui::Color32::from_rgb(82, 118, 152)),
+                );
             });
         });
 }
@@ -181,50 +236,166 @@ fn welcome_ui(
     let Some(ctx) = contexts.try_ctx_mut() else {
         return;
     };
-    egui::CentralPanel::default().show(ctx, |ui| {
-        ui.vertical(|ui| {
-            ui.heading("Welcome to FreeFrog GEO");
-            ui.label("Manage projects, import drillhole data, and explore licence areas.");
-            ui.add_space(16.0);
 
-            ui.horizontal(|ui| {
-                if ui.button("➕ New Project").clicked() {
-                    new_project.open = true;
-                }
-                if ui.button("📂 Open Project").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        open_events.send(OpenProjectRequest { path });
-                    }
-                }
+    egui::CentralPanel::default()
+        .frame(egui::Frame::none().fill(ctx.style().visuals.panel_fill))
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.0);
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::symmetric(32.0, 28.0))
+                    .rounding(egui::Rounding::same(18.0))
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width().min(640.0));
+                        ui.vertical_centered(|ui| {
+                            ui.heading("Welcome to FreeFrog GEO");
+                            ui.label(
+                                egui::RichText::new(
+                                    "Manage licence areas, drillhole datasets and visualise geology in 3D.",
+                                )
+                                .size(16.0),
+                            );
+                        });
+
+                        ui.add_space(20.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Get started")
+                                    .size(14.0)
+                                    .color(ui.visuals().strong_text_color()),
+                            );
+                            ui.add_space(8.0);
+
+                            let button_width = ui.available_width();
+                            if primary_button(ui, "Create New Project", button_width).clicked() {
+                                new_project.open = true;
+                            }
+                            if secondary_button(ui, "Open Existing Project", button_width).clicked() {
+                                if let Some(path) = rfd::FileDialog::new().pick_folder() {
+                                    open_events.send(OpenProjectRequest { path });
+                                }
+                            }
+                        });
+
+                        ui.add_space(24.0);
+                        ui.separator();
+                        ui.add_space(12.0);
+
+                        ui.label(
+                            egui::RichText::new("Recent projects")
+                                .size(14.0)
+                                .color(ui.visuals().strong_text_color()),
+                        );
+                        ui.add_space(10.0);
+                        render_recent_projects(ui, &session.recent, &mut open_events);
+
+                        if let Some(status) = &session.status {
+                            ui.add_space(18.0);
+                            ui.separator();
+                            ui.add_space(12.0);
+                            ui.label(
+                                egui::RichText::new(status)
+                                    .color(ui.visuals().text_color())
+                                    .italics(),
+                            );
+                        }
+                    });
             });
+        });
+}
 
-            ui.add_space(24.0);
-            ui.separator();
-            ui.add_space(12.0);
+fn primary_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
+    ui.add_sized(
+        [width, 44.0],
+        egui::Button::new(egui::RichText::new(text).size(16.0))
+            .fill(ui.visuals().selection.bg_fill)
+            .min_size(egui::vec2(width, 44.0)),
+    )
+}
 
-            ui.heading("Recent Projects");
-            ui.add_space(8.0);
+fn secondary_button(ui: &mut egui::Ui, text: &str, width: f32) -> egui::Response {
+    ui.add_sized(
+        [width, 42.0],
+        egui::Button::new(egui::RichText::new(text).size(15.0))
+            .fill(ui.visuals().extreme_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .min_size(egui::vec2(width, 42.0)),
+    )
+}
 
-            if session.recent.is_empty() {
-                ui.label("Projects you open will be listed here for quick access.");
-            } else {
-                for path in &session.recent {
-                    let label = path
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.display().to_string());
-                    if ui.button(label).clicked() {
+fn render_recent_projects(
+    ui: &mut egui::Ui,
+    projects: &[PathBuf],
+    open_events: &mut EventWriter<OpenProjectRequest>,
+) {
+    if projects.is_empty() {
+        ui.label("Recent projects will appear here as you work.");
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .max_height(220.0)
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for path in projects {
+                    if recent_project_card(ui, path) {
                         open_events.send(OpenProjectRequest { path: path.clone() });
                     }
+                    ui.add_space(8.0);
                 }
-            }
-
-            if let Some(status) = &session.status {
-                ui.add_space(12.0);
-                ui.colored_label(egui::Color32::YELLOW, status);
-            }
+            });
         });
-    });
+}
+
+fn recent_project_card(ui: &mut egui::Ui, path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    let initial = name.chars().next().unwrap_or('?');
+
+    let size = egui::vec2(160.0, 120.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let rounding = egui::Rounding::same(12.0);
+
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        let hue = (hasher.finish() % 360) as f32 / 360.0;
+        let fill = egui::Color32::from(Hsva::new(hue, 0.45, 0.30, 1.0));
+
+        painter.rect_filled(rect, rounding, fill);
+        painter.rect_stroke(
+            rect,
+            rounding,
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+        );
+
+        painter.text(
+            rect.center_top() + egui::vec2(0.0, 18.0),
+            egui::Align2::CENTER_TOP,
+            initial,
+            egui::FontId::proportional(42.0),
+            egui::Color32::from_rgb(230, 242, 255),
+        );
+
+        painter.text(
+            rect.center_bottom() - egui::vec2(0.0, 18.0),
+            egui::Align2::CENTER_BOTTOM,
+            name,
+            egui::FontId::proportional(15.0),
+            ui.visuals().text_color(),
+        );
+    }
+
+    response.clicked()
 }
 
 fn new_project_dialog(
@@ -244,94 +415,78 @@ fn new_project_dialog(
     egui::Window::new("Create New Project")
         .collapsible(false)
         .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, |ui| {
-            ui.label("Projects rely on a single licence-area polygon in UTM (Easting/Northing/Elevation).");
-            ui.label("Select an empty directory that will become the project root.");
+            ui.set_min_width(420.0);
+            ui.label("Choose an empty folder to host the project. The folder name becomes the project name.");
             ui.add_space(12.0);
 
-            ui.label("Project Name");
-            ui.text_edit_singleline(&mut wizard.name);
-            ui.add_space(8.0);
-
-            ui.label("Project Directory");
+            ui.label("Project Folder");
             ui.horizontal(|ui| {
-                let display = wizard
-                    .project_dir
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "Choose a folder...".to_string());
-                ui.label(display);
+                ui.label(wizard.project_dir_display());
                 if ui.button("Browse...").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
                         wizard.project_dir = Some(path);
+                        wizard.error = None;
                     }
                 }
             });
 
-            ui.add_space(8.0);
-            ui.label("Licence Area (GeoPackage, CSV or GeoJSON)");
+            if let Some(name) = wizard.derived_name() {
+                ui.label(
+                    egui::RichText::new(format!("Project name will be: {name}")).color(ui.visuals().weak_text_color()),
+                );
+            }
+
+            ui.add_space(12.0);
+            ui.label("Licence Polygon (GeoPackage, CSV or GeoJSON)");
             ui.horizontal(|ui| {
-                let display = wizard
-                    .license_path
-                    .as_ref()
-                    .map(|p| p
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| p.display().to_string()))
-                    .unwrap_or_else(|| "Select a polygon file...".to_string());
-                ui.label(display);
+                ui.label(wizard.license_display());
                 if ui.button("Select File...").clicked() {
                     let mut dialog = rfd::FileDialog::new();
                     dialog = dialog.add_filter("Licence Polygon", &["gpkg", "csv", "geojson", "json"]);
                     if let Some(path) = dialog.pick_file() {
                         wizard.license_path = Some(path);
+                        wizard.error = None;
                     }
                 }
             });
 
-            ui.add_space(8.0);
-            ui.label("Supported formats: GeoPackage (polygon layer), CSV (EASTING/NORTHING/ELEVATION) or GeoJSON polygon.");
-            ui.label("All coordinates must be in metres relative to the project origin.");
+            ui.label(
+                egui::RichText::new("All coordinates must be metres in UTM grid (Easting, Northing, Elevation).")
+                    .color(ui.visuals().weak_text_color()),
+            );
 
             if let Some(error) = &wizard.error {
-                ui.add_space(8.0);
-                ui.colored_label(egui::Color32::RED, error);
+                ui.add_space(10.0);
+                ui.colored_label(egui::Color32::from_rgb(220, 80, 80), error);
             }
 
-            ui.add_space(12.0);
+            ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if ui.button("Create").clicked() {
-                    if wizard.name.trim().is_empty() {
-                        wizard.error = Some("Please enter a project name.".into());
+                if ui.button("Create Project").clicked() {
+                    if wizard.project_dir.is_none() {
+                        wizard.error = Some("Select a project folder.".into());
                         return;
                     }
-                    let Some(root) = wizard.project_dir.clone() else {
-                        wizard.error = Some("Select a project directory.".into());
+                    let Some(project_name) = wizard.derived_name() else {
+                        wizard.error = Some("Project folder must have a valid name.".into());
                         return;
                     };
                     let Some(license) = wizard.license_path.clone() else {
-                        wizard.error = Some("Select a licence area file.".into());
+                        wizard.error = Some("Select a licence polygon file.".into());
                         return;
                     };
 
-                    let ext_valid = license
-                        .extension()
-                        .and_then(|ext| ext.to_str())
-                        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "gpkg" | "csv" | "geojson" | "json"))
-                        .unwrap_or(false);
-
-                    if !ext_valid {
-                        wizard.error = Some("Licence area must be .gpkg, .csv, .geojson or .json.".into());
-                        return;
-                    }
-
                     create_events.send(CreateProjectRequest {
-                        root,
-                        name: wizard.name.trim().to_owned(),
+                        root: wizard.project_dir.clone().unwrap(),
+                        name: project_name,
                         license_path: license,
                     });
+
                     should_close = true;
                 }
+
                 if ui.button("Cancel").clicked() {
                     should_close = true;
                 }
@@ -339,11 +494,7 @@ fn new_project_dialog(
         });
 
     if should_close {
-        wizard.open = false;
-        wizard.error = None;
-        wizard.name.clear();
-        wizard.project_dir = None;
-        wizard.license_path = None;
+        wizard.clear();
     }
 }
 
@@ -355,7 +506,7 @@ fn handle_open_project(
     for event in events.read() {
         match load_project(&event.path) {
             Ok(project) => {
-                session.status = Some(format!("Loaded project '{}'.", project.metadata.name));
+                session.status = Some(format!("Project \"{}\" is ready.", project.metadata.name));
                 session.add_recent(&project.root);
                 session.current = Some(project);
                 next_state.set(UiState::Workspace);
@@ -375,7 +526,7 @@ fn handle_create_project(
     for event in events.read() {
         match create_project(&event.root, event.name.clone(), &event.license_path) {
             Ok(project) => {
-                session.status = Some(format!("Created project '{}'.", project.metadata.name));
+                session.status = Some(format!("Created project \"{}\"", project.metadata.name));
                 session.add_recent(&project.root);
                 session.current = Some(project);
                 next_state.set(UiState::Workspace);
@@ -399,7 +550,6 @@ fn workspace_ui(
     }
 
     let project = session.current.clone().unwrap();
-    let ctx = contexts.ctx_mut();
 
     let Some(ctx) = contexts.try_ctx_mut() else {
         return;
@@ -420,7 +570,8 @@ fn workspace_ui(
                 }
                 if ui.button("Save").clicked() {
                     session.status = Some(
-                        "Saving workflow is not yet implemented; coming in a future release.".into(),
+                        "Saving workflow is not yet implemented; coming in a future release."
+                            .into(),
                     );
                     ui.close_menu();
                 }
@@ -448,8 +599,7 @@ fn workspace_ui(
             ));
             ui.label(format!(
                 "Elevation range: {:.1} – {:.1} m",
-                bounds.min[2],
-                bounds.max[2]
+                bounds.min[2], bounds.max[2]
             ));
         });
     });
@@ -487,7 +637,8 @@ fn workspace_ui(
             ui.add_space(12.0);
             if ui.button("Plan Drillhole").clicked() {
                 session.status = Some(
-                    "Drillhole planning is on the roadmap; workflow integration is coming soon.".into(),
+                    "Drillhole planning is on the roadmap; workflow integration is coming soon."
+                        .into(),
                 );
             }
             if ui.button("Add GIS Data").clicked() {
@@ -497,10 +648,70 @@ fn workspace_ui(
             if ui.button("← Back to Welcome").clicked() {
                 next_state.set(UiState::Welcome);
             }
-            if let Some(status) = &session.status {
-                ui.add_space(8.0);
-                ui.label(status);
+        });
+
+    egui::TopBottomPanel::bottom("workspace_footer")
+        .resizable(true)
+        .default_height(140.0)
+        .show(ctx, |ui| {
+            let mut clear_status = false;
+
+            ui.horizontal(|ui| {
+                ui.heading("Workspace Console");
+                ui.separator();
+                ui.label(format!("Project root: {}", project.root.display()));
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Recent activity:").color(ui.visuals().strong_text_color()),
+                );
+                if let Some(status) = session.status.as_ref() {
+                    ui.label(status);
+                    if ui.small_button("Clear").clicked() {
+                        clear_status = true;
+                    }
+                } else {
+                    ui.label("Ready.");
+                }
+            });
+
+            if clear_status {
+                session.status = None;
             }
+
+            ui.add_space(10.0);
+            egui::Grid::new("workspace_console_stats")
+                .num_columns(3)
+                .spacing([16.0, 6.0])
+                .striped(true)
+                .show(ui, |ui| {
+                    let bounds = &project.metadata.license.bounds;
+                    ui.label("Extent X");
+                    ui.monospace(format!("{:.1} m", (bounds.max[0] - bounds.min[0]).abs()));
+                    ui.label("Extent Y");
+                    ui.monospace(format!("{:.1} m", (bounds.max[1] - bounds.min[1]).abs()));
+                    ui.label("Elevation Δ");
+                    ui.monospace(format!("{:.1} m", (bounds.max[2] - bounds.min[2]).abs()));
+                    ui.end_row();
+
+                    ui.label("Collars");
+                    ui.monospace(format!("{}", project.data.collars.len()));
+                    ui.label("Surveys");
+                    ui.monospace(format!("{}", project.data.surveys.len()));
+                    ui.label("Assays");
+                    ui.monospace(format!("{}", project.data.assays.len()));
+                    ui.end_row();
+
+                    ui.label("Lithologies");
+                    ui.monospace(format!("{}", project.data.lithologies.len()));
+                    ui.label("Outline points");
+                    ui.monospace(format!("{}", project.metadata.license.outline.len()));
+                    ui.label("Licence file");
+                    ui.monospace(&project.metadata.license.path);
+                    ui.end_row();
+                });
         });
 
     egui::CentralPanel::default()
@@ -574,10 +785,16 @@ fn sync_workspace_scene(
     if outline_points.is_empty() {
         commands.remove_resource::<LicenseOutline>();
     } else {
-        commands.insert_resource(LicenseOutline { points: outline_points });
+        commands.insert_resource(LicenseOutline {
+            points: outline_points,
+        });
 
         if let Some((mut transform, mut controller)) = controller_query.iter_mut().next() {
-            align_camera_to_bounds(&mut transform, &mut controller, &project.metadata.license.bounds);
+            align_camera_to_bounds(
+                &mut transform,
+                &mut controller,
+                &project.metadata.license.bounds,
+            );
         }
     }
 
