@@ -1,11 +1,11 @@
-//! Rendering and scene management systems.
-
 use bevy::math::primitives::Cuboid;
 use bevy::prelude::*;
 
 mod camera;
+mod topography;
 
 pub use camera::{CameraController, CameraControllerPlugin};
+pub use topography::spawn_topography;
 
 pub fn register(app: &mut App) {
     app.add_plugins(CameraControllerPlugin);

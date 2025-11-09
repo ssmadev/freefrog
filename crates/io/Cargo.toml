@@ -16,6 +16,12 @@ geo-types = { workspace = true }
 geojson = { workspace = true }
 hex = { workspace = true }
 rusqlite = { workspace = true }
+reqwest = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+utm = { workspace = true }
+geo = { workspace = true }
+proj = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

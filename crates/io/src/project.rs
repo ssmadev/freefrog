@@ -1,10 +1,10 @@
+use crate::terrain::{generate_topography, TopographyData};
 use freefrog_geodata::{AssayInterval, CollarRecord, LithologyInterval, SurveyRecord};
-use geo_types::{Geometry, LineString};
 use geojson::GeoJson;
 use hex::decode as decode_hex;
 use rusqlite::Connection;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use shared::{FreeFrogError, Result};
+use shared::{push_progress_log, FreeFrogError, Result};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,7 @@ pub struct ProjectData {
     pub surveys: Vec<SurveyRecord>,
     pub assays: Vec<AssayInterval>,
     pub lithologies: Vec<LithologyInterval>,
+    pub topography: Option<TopographyData>,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +70,11 @@ impl Project {
         load_project(root)
     }
 
-    pub fn create(root: impl AsRef<Path>, name: String, license_source: impl AsRef<Path>) -> Result<Self> {
+    pub fn create(
+        root: impl AsRef<Path>,
+        name: String,
+        license_source: impl AsRef<Path>,
+    ) -> Result<Self> {
         create_project(root, name, license_source)
     }
 }
@@ -89,6 +94,7 @@ pub fn load_project(root: impl AsRef<Path>) -> Result<Project> {
         surveys: read_csv_dir::<SurveyRecord>(&root.join(SURVEY_DIR))?,
         assays: read_csv_dir::<AssayInterval>(&root.join(ASSAY_DIR))?,
         lithologies: read_csv_dir::<LithologyInterval>(&root.join(LITHO_DIR))?,
+        topography: load_topography(root)?,
     };
 
     let tree = build_project_tree(root)?;
@@ -161,6 +167,12 @@ pub fn create_project(
     let meta_file = File::create(meta_path)?;
     serde_json::to_writer_pretty(meta_file, &metadata)?;
 
+    if let Err(err) = generate_topography(target, &metadata.license) {
+        push_progress_log(format!(
+            "Topography generation failed: {err}. The project will still open without terrain."
+        ));
+    }
+
     load_project(target)
 }
 
@@ -176,14 +188,20 @@ where
 
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| path.extension().map(|ext| ext.eq_ignore_ascii_case("csv")).unwrap_or(false))
+        .filter(|path| {
+            path.extension()
+                .map(|ext| ext.eq_ignore_ascii_case("csv"))
+                .unwrap_or(false)
+        })
         .collect();
 
     entries.sort();
 
     for path in entries {
         let file = File::open(&path)?;
-        let mut reader = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(file);
+        let mut reader = csv::ReaderBuilder::new()
+            .trim(csv::Trim::All)
+            .from_reader(file);
         for result in reader.deserialize() {
             let record: T = result?;
             records.push(record);
@@ -257,9 +275,50 @@ fn load_license_outline(path: &Path) -> Result<(Vec<[f64; 3]>, BoundingBox)> {
     Ok((outline, bounds))
 }
 
+#[derive(Deserialize)]
+struct StoredTopographyMetadata {
+    grid_width: usize,
+    grid_height: usize,
+    resolution_m: f32,
+    origin: [f64; 3],
+    min_height: f32,
+    max_height: f32,
+}
+
+fn load_topography(root: &Path) -> Result<Option<TopographyData>> {
+    let topo_dir = root.join("topography");
+    let meta_path = topo_dir.join("topography.json");
+    let data_path = topo_dir.join("topography.bin");
+    if !meta_path.exists() || !data_path.exists() {
+        return Ok(None);
+    }
+
+    let metadata_file = File::open(&meta_path)?;
+    let metadata: StoredTopographyMetadata = serde_json::from_reader(metadata_file)?;
+
+    let mut data_file = File::open(&data_path)?;
+    let mut buffer = vec![0u8; metadata.grid_width * metadata.grid_height * 4];
+    data_file.read_exact(&mut buffer)?;
+    let heights = buffer
+        .chunks_exact(4)
+        .map(|chunk| f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect::<Vec<_>>();
+
+    Ok(Some(TopographyData {
+        grid_size: [metadata.grid_width, metadata.grid_height],
+        resolution: metadata.resolution_m,
+        origin: metadata.origin,
+        min_height: metadata.min_height,
+        max_height: metadata.max_height,
+        heights,
+    }))
+}
+
 fn compute_bounds(points: &[[f64; 3]]) -> Result<BoundingBox> {
     if points.is_empty() {
-        return Err(FreeFrogError::Other("Cannot compute bounds for empty outline".into()));
+        return Err(FreeFrogError::Other(
+            "Cannot compute bounds for empty outline".into(),
+        ));
     }
 
     let mut min = [f64::INFINITY; 3];
@@ -288,7 +347,9 @@ struct PolygonCsvRecord {
 
 fn parse_polygon_csv(path: &Path) -> Result<Vec<[f64; 3]>> {
     let file = File::open(path)?;
-    let mut reader = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(file);
+    let mut reader = csv::ReaderBuilder::new()
+        .trim(csv::Trim::All)
+        .from_reader(file);
 
     let mut points = Vec::new();
     for record in reader.deserialize::<PolygonCsvRecord>() {
@@ -311,7 +372,11 @@ fn parse_polygon_gpkg(path: &Path) -> Result<Vec<[f64; 3]>> {
         .map_err(|err| FreeFrogError::Other(format!("Failed to open GeoPackage: {err}")))?;
     let (table, geom_column) = find_feature_table(&conn)?;
 
-    let sql = format!("SELECT hex({geom}) FROM {table} LIMIT 1", geom = geom_column, table = table);
+    let sql = format!(
+        "SELECT hex({geom}) FROM {table} LIMIT 1",
+        geom = geom_column,
+        table = table
+    );
     let blob_hex: String = conn
         .query_row(&sql, [], |row| row.get(0))
         .map_err(|err| FreeFrogError::Other(format!("Failed to read geometry blob: {err}")))?;
@@ -347,9 +412,9 @@ fn find_feature_table(conn: &Connection) -> Result<(String, String)> {
             [&table],
             |row| row.get(0),
         )
-        .map_err(|err| FreeFrogError::Other(format!(
-            "Failed to read geometry column metadata: {err}"
-        )))?;
+        .map_err(|err| {
+            FreeFrogError::Other(format!("Failed to read geometry column metadata: {err}"))
+        })?;
 
     Ok((table, geom_column))
 }
@@ -407,7 +472,7 @@ fn parse_wkb_outline(bytes: &[u8]) -> Result<(Vec<[f64; 3]>, usize)> {
         }
     };
 
-    let mut geom_type = read_u32(&mut cursor, little_endian)?;
+    let geom_type = read_u32(&mut cursor, little_endian)?;
     let (base_type, has_z) = normalize_wkb_type(geom_type);
 
     let outline = match base_type {
@@ -446,10 +511,14 @@ fn read_polygon_outline(
             ));
         }
 
-        for point_index in 0..point_count {
+        for _point_index in 0..point_count {
             let x = read_f64(cursor, little_endian)?;
             let y = read_f64(cursor, little_endian)?;
-            let z = if has_z { read_f64(cursor, little_endian)? } else { 0.0 };
+            let z = if has_z {
+                read_f64(cursor, little_endian)?
+            } else {
+                0.0
+            };
 
             if ring_index == 0 {
                 outline.push([x, y, z]);
@@ -469,7 +538,7 @@ fn read_polygon_outline(
 fn read_multipolygon_outline(
     cursor: &mut Cursor<&[u8]>,
     little_endian: bool,
-    has_z: bool,
+    _has_z: bool,
 ) -> Result<Vec<[f64; 3]>> {
     let polygon_count = read_u32(cursor, little_endian)?;
     if polygon_count == 0 {
@@ -568,9 +637,9 @@ fn parse_polygon_geojson(path: &Path) -> Result<Vec<[f64; 3]>> {
     let outline = match geojson {
         GeoJson::Geometry(geometry) => geometry_value_to_outline(&geometry.value)?,
         GeoJson::Feature(feature) => {
-            let geometry = feature
-                .geometry
-                .ok_or_else(|| FreeFrogError::Other("GeoJSON feature does not contain geometry".into()))?;
+            let geometry = feature.geometry.ok_or_else(|| {
+                FreeFrogError::Other("GeoJSON feature does not contain geometry".into())
+            })?;
             geometry_value_to_outline(&geometry.value)?
         }
         GeoJson::FeatureCollection(collection) => {
@@ -578,7 +647,9 @@ fn parse_polygon_geojson(path: &Path) -> Result<Vec<[f64; 3]>> {
                 .features
                 .iter()
                 .find_map(|feature| feature.geometry.as_ref())
-                .ok_or_else(|| FreeFrogError::Other("GeoJSON feature collection is empty".into()))?;
+                .ok_or_else(|| {
+                    FreeFrogError::Other("GeoJSON feature collection is empty".into())
+                })?;
             geometry_value_to_outline(&geometry.value)?
         }
     };
@@ -612,14 +683,12 @@ fn extract_geojson_ring(ring: Option<&Vec<Vec<f64>>>) -> Result<Vec<[f64; 3]>> {
 
     let mut outline = Vec::with_capacity(ring.len());
     for coord in ring {
-        let easting = coord
-            .get(0)
-            .copied()
-            .ok_or_else(|| FreeFrogError::Other("GeoJSON coordinate is missing easting (x)".into()))?;
-        let northing = coord
-            .get(1)
-            .copied()
-            .ok_or_else(|| FreeFrogError::Other("GeoJSON coordinate is missing northing (y)".into()))?;
+        let easting = coord.get(0).copied().ok_or_else(|| {
+            FreeFrogError::Other("GeoJSON coordinate is missing easting (x)".into())
+        })?;
+        let northing = coord.get(1).copied().ok_or_else(|| {
+            FreeFrogError::Other("GeoJSON coordinate is missing northing (y)".into())
+        })?;
         let elevation = coord.get(2).copied().unwrap_or(0.0);
         outline.push([easting, northing, elevation]);
     }
@@ -631,27 +700,6 @@ fn extract_geojson_ring(ring: Option<&Vec<Vec<f64>>>) -> Result<Vec<[f64; 3]>> {
     }
 
     Ok(outline)
-}
-
-fn geometry_to_outline(geometry: &Geometry<f64>) -> Result<Vec<[f64; 3]>> {
-    match geometry {
-        Geometry::Polygon(polygon) => Ok(linestring_to_outline(polygon.exterior())),
-        Geometry::MultiPolygon(multi) => multi
-            .0
-            .first()
-            .map(|polygon| linestring_to_outline(polygon.exterior()))
-            .ok_or_else(|| FreeFrogError::Other("MultiPolygon geometry does not contain any rings".into())),
-        _ => Err(FreeFrogError::Other(
-            "License area geometry must be a polygon or multipolygon".into(),
-        )),
-    }
-}
-
-fn linestring_to_outline(line_string: &LineString<f64>) -> Vec<[f64; 3]> {
-    line_string
-        .points_iter()
-        .map(|point| [point.x(), point.y(), 0.0])
-        .collect()
 }
 
 #[cfg(test)]
@@ -718,7 +766,8 @@ mod tests {
             "EASTING,NORTHING,ELEVATION\n0,0,0\n5,0,0\n5,5,0\n0,5,0\n",
         );
 
-        let project = create_project(&root, "New Project".into(), &license).expect("create project");
+        let project =
+            create_project(&root, "New Project".into(), &license).expect("create project");
 
         assert!(root.join(COLLAR_DIR).exists());
         assert!(root.join(SURVEY_DIR).exists());

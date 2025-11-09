@@ -11,3 +11,5 @@ csv = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+once_cell = "1.19"
+parking_lot = "0.12"

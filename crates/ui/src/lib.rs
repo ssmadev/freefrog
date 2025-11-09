@@ -5,8 +5,9 @@ use egui::epaint::Hsva;
 use freefrog_io::project::{
     create_project, load_project, BoundingBox, Project, ProjectNode, ProjectNodeKind,
 };
-use freefrog_viz::CameraController;
-use shared::FreeFrogError;
+use freefrog_viz::{spawn_topography, CameraController};
+use shared::{drain_progress_logs, FreeFrogError};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,10 +35,13 @@ pub struct ProjectSession {
     pub current: Option<Project>,
     pub recent: Vec<PathBuf>,
     pub status: Option<String>,
+    pub console: VecDeque<String>,
     storage_path: Option<PathBuf>,
 }
 
 impl ProjectSession {
+    const MAX_CONSOLE_LINES: usize = 400;
+
     fn load() -> Self {
         let mut session = ProjectSession::default();
 
@@ -80,6 +84,17 @@ impl ProjectSession {
             self.recent.truncate(8);
         }
         self.save_recent();
+    }
+
+    fn push_log(&mut self, message: impl Into<String>) {
+        if self.console.len() >= Self::MAX_CONSOLE_LINES {
+            self.console.pop_front();
+        }
+        self.console.push_back(message.into());
+    }
+
+    fn clear_console(&mut self) {
+        self.console.clear();
     }
 }
 
@@ -164,7 +179,8 @@ impl Plugin for FreeFrogUiPlugin {
                 (sync_workspace_scene, workspace_ui, draw_license_outline)
                     .run_if(in_state(UiState::Workspace)),
             )
-            .add_systems(OnExit(UiState::Workspace), cleanup_workspace_scene);
+            .add_systems(OnExit(UiState::Workspace), cleanup_workspace_scene)
+            .add_systems(Update, collect_progress_logs);
     }
 }
 
@@ -302,6 +318,26 @@ fn welcome_ui(
                                     .color(ui.visuals().text_color())
                                     .italics(),
                             );
+                        }
+
+                        if !session.console.is_empty() {
+                            ui.add_space(16.0);
+                            ui.separator();
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("Console log")
+                                    .size(13.0)
+                                    .color(ui.visuals().strong_text_color()),
+                            );
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .max_height(200.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in session.console.iter() {
+                                        ui.label(line);
+                                    }
+                                });
                         }
                     });
             });
@@ -507,12 +543,23 @@ fn handle_open_project(
         match load_project(&event.path) {
             Ok(project) => {
                 session.status = Some(format!("Project \"{}\" is ready.", project.metadata.name));
+                session.push_log(format!(
+                    "Loaded project \"{}\" from {}",
+                    project.metadata.name,
+                    event.path.display()
+                ));
                 session.add_recent(&project.root);
                 session.current = Some(project);
                 next_state.set(UiState::Workspace);
             }
             Err(err) => {
-                session.status = Some(format!("Could not open project: {}", human_error(err)));
+                let message = human_error(err);
+                session.status = Some(format!("Could not open project: {}", message));
+                session.push_log(format!(
+                    "Failed to open project at {}: {}",
+                    event.path.display(),
+                    message
+                ));
             }
         }
     }
@@ -527,14 +574,35 @@ fn handle_create_project(
         match create_project(&event.root, event.name.clone(), &event.license_path) {
             Ok(project) => {
                 session.status = Some(format!("Created project \"{}\"", project.metadata.name));
+                session.push_log(format!(
+                    "Created project \"{}\" in {}",
+                    project.metadata.name,
+                    project.root.display()
+                ));
                 session.add_recent(&project.root);
                 session.current = Some(project);
                 next_state.set(UiState::Workspace);
             }
             Err(err) => {
-                session.status = Some(format!("Project creation failed: {}", human_error(err)));
+                let message = human_error(err);
+                session.status = Some(format!("Project creation failed: {}", message));
+                session.push_log(format!(
+                    "Project creation failed for {}: {}",
+                    event.root.display(),
+                    message
+                ));
             }
         }
+    }
+}
+
+fn collect_progress_logs(mut session: ResMut<ProjectSession>) {
+    let logs = drain_progress_logs();
+    if logs.is_empty() {
+        return;
+    }
+    for entry in logs {
+        session.push_log(entry);
     }
 }
 
@@ -635,6 +703,33 @@ fn workspace_ui(
             ui.label(format!("Lithologies: {}", project.data.lithologies.len()));
 
             ui.add_space(12.0);
+            match &project.data.topography {
+                Some(topography) => {
+                    ui.label(
+                        egui::RichText::new("Topography")
+                            .size(14.0)
+                            .color(ui.visuals().strong_text_color()),
+                    );
+                    ui.label(format!(
+                        "Grid: {} × {} @ {:.0} m",
+                        topography.grid_size[0], topography.grid_size[1], topography.resolution
+                    ));
+                    ui.label(format!(
+                        "Elevation range: {:.1} – {:.1} m",
+                        topography.min_height, topography.max_height
+                    ));
+                }
+                None => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Topography not yet available. Check console logs for details.",
+                        )
+                        .italics(),
+                    );
+                }
+            }
+
+            ui.add_space(12.0);
             if ui.button("Plan Drillhole").clicked() {
                 session.status = Some(
                     "Drillhole planning is on the roadmap; workflow integration is coming soon."
@@ -652,7 +747,7 @@ fn workspace_ui(
 
     egui::TopBottomPanel::bottom("workspace_footer")
         .resizable(true)
-        .default_height(140.0)
+        .default_height(220.0)
         .show(ctx, |ui| {
             let mut clear_status = false;
 
@@ -679,6 +774,7 @@ fn workspace_ui(
 
             if clear_status {
                 session.status = None;
+                session.clear_console();
             }
 
             ui.add_space(10.0);
@@ -712,6 +808,26 @@ fn workspace_ui(
                     ui.monospace(&project.metadata.license.path);
                     ui.end_row();
                 });
+
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new("Console log")
+                    .size(13.0)
+                    .color(ui.visuals().strong_text_color()),
+            );
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .max_height(220.0)
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    if session.console.is_empty() {
+                        ui.label("No log entries yet.");
+                    } else {
+                        for line in session.console.iter() {
+                            ui.label(line);
+                        }
+                    }
+                });
         });
 
     egui::CentralPanel::default()
@@ -740,6 +856,7 @@ struct WorkspaceSceneRoot;
 #[derive(Resource, Default)]
 struct WorkspaceSceneState {
     project_root: Option<PathBuf>,
+    topography_entity: Option<Entity>,
 }
 
 #[derive(Resource, Clone)]
@@ -763,9 +880,15 @@ fn sync_workspace_scene(
     session: Res<ProjectSession>,
     mut controller_query: Query<(&mut Transform, &mut CameraController)>,
     mut scene_state: ResMut<WorkspaceSceneState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    roots: Query<Entity, With<WorkspaceSceneRoot>>,
 ) {
     let Some(project) = session.current.as_ref() else {
         commands.remove_resource::<LicenseOutline>();
+        if let Some(entity) = scene_state.topography_entity.take() {
+            commands.entity(entity).despawn_recursive();
+        }
         scene_state.project_root = None;
         return;
     };
@@ -773,6 +896,14 @@ fn sync_workspace_scene(
     if scene_state.project_root.as_ref() == Some(&project.root) {
         return;
     }
+
+    if let Some(entity) = scene_state.topography_entity.take() {
+        commands.entity(entity).despawn_recursive();
+    }
+
+    let Some(root_entity) = roots.iter().next() else {
+        return;
+    };
 
     let outline_points: Vec<Vec3> = project
         .metadata
@@ -799,6 +930,18 @@ fn sync_workspace_scene(
     }
 
     scene_state.project_root = Some(project.root.clone());
+
+    if let Some(topography) = project.data.topography.as_ref() {
+        if let Some(entity) = spawn_topography(
+            &mut commands,
+            root_entity,
+            &mut meshes,
+            &mut materials,
+            topography,
+        ) {
+            scene_state.topography_entity = Some(entity);
+        }
+    }
 }
 
 fn align_camera_to_bounds(

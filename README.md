@@ -50,3 +50,8 @@ FreeFrog GEO/
 3. Run `cargo run -p freefrog_app` to launch the development build (placeholder until implementation).
 
 Detailed setup instructions and module documentation will be added as the implementation progresses.
+
+## SRTM Topography Pipeline
+- During project creation FreeFrog GEO downloads the SRTM 1 arc-second tiles covering the licence polygon, clips the DEM to the licence footprint, and generates a 10 m resolution mesh that is added to the 3D workspace.
+- Provide NASA Earthdata credentials via the `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD` environment variables to access the official distribution; if authentication fails, the downloader automatically falls back to the open AWS S3 mirror.
+- Progress is streamed into the in-app console while the project is being created, so you can follow download and processing steps before the workspace opens.

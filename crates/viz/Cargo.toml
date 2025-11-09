@@ -9,3 +9,4 @@ license = "MIT OR Apache-2.0"
 anyhow = { workspace = true }
 bevy = { workspace = true }
 shared = { path = "../../shared" }
+freefrog_io = { path = "../io" }
