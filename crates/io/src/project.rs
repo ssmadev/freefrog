@@ -1,19 +1,37 @@
 use freefrog_geodata::{AssayInterval, CollarRecord, LithologyInterval, SurveyRecord};
+use geo_types::{Geometry, LineString};
+use geojson::GeoJson;
+use hex::decode as decode_hex;
+use rusqlite::Connection;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use shared::{FreeFrogError, Result};
 use std::fs::{self, File};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 const COLLAR_DIR: &str = "COLLAR";
 const SURVEY_DIR: &str = "SURVEY";
 const ASSAY_DIR: &str = "ASSAY";
 const LITHO_DIR: &str = "LITH";
+const PROJECT_META_FILE: &str = "project.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoundingBox {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LicenseAreaMetadata {
+    pub path: String,
+    pub outline: Vec<[f64; 3]>,
+    pub bounds: BoundingBox,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectMetadata {
     pub name: String,
-    pub epsg: u32,
-    pub units: String,
+    pub license: LicenseAreaMetadata,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,21 +69,18 @@ impl Project {
         load_project(root)
     }
 
-    pub fn create(root: impl AsRef<Path>, metadata: ProjectMetadata) -> Result<Self> {
-        create_project(root, metadata)
+    pub fn create(root: impl AsRef<Path>, name: String, license_source: impl AsRef<Path>) -> Result<Self> {
+        create_project(root, name, license_source)
     }
 }
 
 pub fn load_project(root: impl AsRef<Path>) -> Result<Project> {
     let root = root.as_ref();
-    if !root.exists() {
-        return Err(FreeFrogError::InvalidProject(root.to_path_buf()));
-    }
-    if !root.is_dir() {
+    if !root.exists() || !root.is_dir() {
         return Err(FreeFrogError::InvalidProject(root.to_path_buf()));
     }
 
-    let meta_path = root.join("project.json");
+    let meta_path = root.join(PROJECT_META_FILE);
     let file = File::open(&meta_path)?;
     let metadata: ProjectMetadata = serde_json::from_reader(file)?;
 
@@ -86,8 +101,13 @@ pub fn load_project(root: impl AsRef<Path>) -> Result<Project> {
     })
 }
 
-pub fn create_project(target: impl AsRef<Path>, metadata: ProjectMetadata) -> Result<Project> {
+pub fn create_project(
+    target: impl AsRef<Path>,
+    name: String,
+    license_source: impl AsRef<Path>,
+) -> Result<Project> {
     let target = target.as_ref();
+    let license_source = license_source.as_ref();
 
     if target.exists() && !target.is_dir() {
         return Err(FreeFrogError::InvalidProject(target.to_path_buf()));
@@ -102,11 +122,42 @@ pub fn create_project(target: impl AsRef<Path>, metadata: ProjectMetadata) -> Re
         return Err(FreeFrogError::InvalidProject(target.to_path_buf()));
     }
 
+    let (mut outline, bounds) = load_license_outline(license_source)?;
+
     for dir in [COLLAR_DIR, SURVEY_DIR, ASSAY_DIR, LITHO_DIR] {
         fs::create_dir_all(target.join(dir))?;
     }
 
-    let meta_path = target.join("project.json");
+    let license_ext = license_source
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let license_filename = if license_ext.is_empty() {
+        "license_area".to_string()
+    } else {
+        format!("license_area.{}", license_ext)
+    };
+
+    fs::copy(license_source, target.join(&license_filename))?;
+
+    if let (Some(first), Some(last)) = (outline.first().copied(), outline.last().copied()) {
+        if first != last {
+            outline.push(first);
+        }
+    }
+
+    let metadata = ProjectMetadata {
+        name,
+        license: LicenseAreaMetadata {
+            path: license_filename,
+            outline,
+            bounds,
+        },
+    };
+
+    let meta_path = target.join(PROJECT_META_FILE);
     let meta_file = File::create(meta_path)?;
     serde_json::to_writer_pretty(meta_file, &metadata)?;
 
@@ -125,20 +176,14 @@ where
 
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|e| e.path()))
-        .filter(|path| {
-            path.extension()
-                .map(|ext| ext.eq_ignore_ascii_case("csv"))
-                .unwrap_or(false)
-        })
+        .filter(|path| path.extension().map(|ext| ext.eq_ignore_ascii_case("csv")).unwrap_or(false))
         .collect();
 
     entries.sort();
 
     for path in entries {
         let file = File::open(&path)?;
-        let mut reader = csv::ReaderBuilder::new()
-            .trim(csv::Trim::All)
-            .from_reader(file);
+        let mut reader = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(file);
         for result in reader.deserialize() {
             let record: T = result?;
             records.push(record);
@@ -150,18 +195,17 @@ where
 
 fn build_project_tree(root: &Path) -> Result<ProjectNode> {
     fn build_node(path: &Path) -> Result<ProjectNode> {
-        let file_type = fs::metadata(path)?;
+        let metadata = fs::metadata(path)?;
         let name = path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
 
-        if file_type.is_dir() {
+        if metadata.is_dir() {
             let mut children: Vec<ProjectNode> = fs::read_dir(path)?
                 .filter_map(|entry| entry.ok())
                 .map(|entry| build_node(&entry.path()))
                 .collect::<Result<_>>()?;
-
             children.sort_by(|a, b| a.name.cmp(&b.name));
 
             Ok(ProjectNode {
@@ -183,6 +227,433 @@ fn build_project_tree(root: &Path) -> Result<ProjectNode> {
     build_node(root)
 }
 
+fn load_license_outline(path: &Path) -> Result<(Vec<[f64; 3]>, BoundingBox)> {
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| ext.to_ascii_lowercase())
+        .ok_or_else(|| FreeFrogError::Other("License area file must have an extension".into()))?;
+
+    let outline = match extension.as_str() {
+        "csv" => parse_polygon_csv(path)?,
+        "gpkg" => parse_polygon_gpkg(path)?,
+        "geojson" | "json" => parse_polygon_geojson(path)?,
+        other => {
+            return Err(FreeFrogError::Other(format!(
+                "Unsupported license area format: {}",
+                other
+            )))
+        }
+    };
+
+    if outline.len() < 3 {
+        return Err(FreeFrogError::Other(
+            "License area must contain at least three vertices".into(),
+        ));
+    }
+
+    let bounds = compute_bounds(&outline)?;
+
+    Ok((outline, bounds))
+}
+
+fn compute_bounds(points: &[[f64; 3]]) -> Result<BoundingBox> {
+    if points.is_empty() {
+        return Err(FreeFrogError::Other("Cannot compute bounds for empty outline".into()));
+    }
+
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+
+    for point in points {
+        for axis in 0..3 {
+            min[axis] = min[axis].min(point[axis]);
+            max[axis] = max[axis].max(point[axis]);
+        }
+    }
+
+    Ok(BoundingBox { min, max })
+}
+
+#[derive(Deserialize)]
+struct PolygonCsvRecord {
+    #[serde(rename = "EASTING")]
+    easting: f64,
+    #[serde(rename = "NORTHING")]
+    northing: f64,
+    #[serde(default)]
+    #[serde(rename = "ELEVATION")]
+    elevation: Option<f64>,
+}
+
+fn parse_polygon_csv(path: &Path) -> Result<Vec<[f64; 3]>> {
+    let file = File::open(path)?;
+    let mut reader = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(file);
+
+    let mut points = Vec::new();
+    for record in reader.deserialize::<PolygonCsvRecord>() {
+        let record = record?;
+        let elevation = record.elevation.unwrap_or(0.0);
+        points.push([record.easting, record.northing, elevation]);
+    }
+
+    if points.len() < 3 {
+        return Err(FreeFrogError::Other(
+            "CSV license area must contain at least three points".into(),
+        ));
+    }
+
+    Ok(points)
+}
+
+fn parse_polygon_gpkg(path: &Path) -> Result<Vec<[f64; 3]>> {
+    let conn = Connection::open(path)
+        .map_err(|err| FreeFrogError::Other(format!("Failed to open GeoPackage: {err}")))?;
+    let (table, geom_column) = find_feature_table(&conn)?;
+
+    let sql = format!("SELECT hex({geom}) FROM {table} LIMIT 1", geom = geom_column, table = table);
+    let blob_hex: String = conn
+        .query_row(&sql, [], |row| row.get(0))
+        .map_err(|err| FreeFrogError::Other(format!("Failed to read geometry blob: {err}")))?;
+
+    if blob_hex.is_empty() {
+        return Err(FreeFrogError::Other(
+            "GeoPackage feature does not contain geometry data".into(),
+        ));
+    }
+
+    let blob = decode_hex(blob_hex)
+        .map_err(|err| FreeFrogError::Other(format!("Invalid GeoPackage geometry blob: {err}")))?;
+
+    parse_gpkg_geometry(&blob)
+}
+
+fn find_feature_table(conn: &Connection) -> Result<(String, String)> {
+    let table: String = conn
+        .query_row(
+            "SELECT table_name FROM gpkg_contents WHERE data_type = 'features' ORDER BY last_change DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|err| {
+            FreeFrogError::Other(format!(
+                "GeoPackage does not expose a feature table: {err}"
+            ))
+        })?;
+
+    let geom_column: String = conn
+        .query_row(
+            "SELECT column_name FROM gpkg_geometry_columns WHERE table_name = ?1 LIMIT 1",
+            [&table],
+            |row| row.get(0),
+        )
+        .map_err(|err| FreeFrogError::Other(format!(
+            "Failed to read geometry column metadata: {err}"
+        )))?;
+
+    Ok((table, geom_column))
+}
+
+fn parse_gpkg_geometry(blob: &[u8]) -> Result<Vec<[f64; 3]>> {
+    if blob.len() < 8 {
+        return Err(FreeFrogError::Other(
+            "GeoPackage geometry header is truncated".into(),
+        ));
+    }
+
+    if &blob[0..2] != b"GP" {
+        return Err(FreeFrogError::Other(
+            "Invalid GeoPackage geometry magic bytes".into(),
+        ));
+    }
+
+    let flags = blob[3];
+    let envelope_indicator = (flags >> 1) & 0x07;
+    let envelope_bytes = match envelope_indicator {
+        0 => 0,
+        1 => 32,
+        2 | 3 => 48,
+        4 => 64,
+        _ => {
+            return Err(FreeFrogError::Other(
+                "Unsupported GeoPackage envelope indicator".into(),
+            ))
+        }
+    } as usize;
+
+    let header_len = 8 + envelope_bytes;
+    if blob.len() <= header_len {
+        return Err(FreeFrogError::Other(
+            "GeoPackage geometry payload is missing WKB data".into(),
+        ));
+    }
+
+    parse_wkb_outline(&blob[header_len..]).map(|(outline, _)| outline)
+}
+
+fn parse_wkb_outline(bytes: &[u8]) -> Result<(Vec<[f64; 3]>, usize)> {
+    if bytes.len() < 5 {
+        return Err(FreeFrogError::Other("Invalid WKB geometry".into()));
+    }
+
+    let mut cursor = Cursor::new(bytes);
+    let little_endian = match read_u8(&mut cursor)? {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(FreeFrogError::Other(
+                "WKB geometry uses an unsupported byte order".into(),
+            ))
+        }
+    };
+
+    let mut geom_type = read_u32(&mut cursor, little_endian)?;
+    let (base_type, has_z) = normalize_wkb_type(geom_type);
+
+    let outline = match base_type {
+        3 => read_polygon_outline(&mut cursor, little_endian, has_z)?,
+        6 => read_multipolygon_outline(&mut cursor, little_endian, has_z)?,
+        _ => {
+            return Err(FreeFrogError::Other(format!(
+                "Unsupported WKB geometry type: {}",
+                geom_type
+            )))
+        }
+    };
+
+    Ok((outline, cursor.position() as usize))
+}
+
+fn read_polygon_outline(
+    cursor: &mut Cursor<&[u8]>,
+    little_endian: bool,
+    has_z: bool,
+) -> Result<Vec<[f64; 3]>> {
+    let ring_count = read_u32(cursor, little_endian)?;
+    if ring_count == 0 {
+        return Err(FreeFrogError::Other(
+            "Polygon must contain at least one ring".into(),
+        ));
+    }
+
+    let mut outline = Vec::new();
+
+    for ring_index in 0..ring_count {
+        let point_count = read_u32(cursor, little_endian)?;
+        if point_count < 2 {
+            return Err(FreeFrogError::Other(
+                "Polygon ring must contain at least two points".into(),
+            ));
+        }
+
+        for point_index in 0..point_count {
+            let x = read_f64(cursor, little_endian)?;
+            let y = read_f64(cursor, little_endian)?;
+            let z = if has_z { read_f64(cursor, little_endian)? } else { 0.0 };
+
+            if ring_index == 0 {
+                outline.push([x, y, z]);
+            }
+        }
+    }
+
+    if outline.len() < 3 {
+        return Err(FreeFrogError::Other(
+            "Polygon exterior ring is too small".into(),
+        ));
+    }
+
+    Ok(outline)
+}
+
+fn read_multipolygon_outline(
+    cursor: &mut Cursor<&[u8]>,
+    little_endian: bool,
+    has_z: bool,
+) -> Result<Vec<[f64; 3]>> {
+    let polygon_count = read_u32(cursor, little_endian)?;
+    if polygon_count == 0 {
+        return Err(FreeFrogError::Other(
+            "MultiPolygon must contain at least one polygon".into(),
+        ));
+    }
+
+    let mut outline = Vec::new();
+
+    for polygon_index in 0..polygon_count {
+        let start_pos = cursor.position() as usize;
+        let remaining = &cursor.get_ref()[start_pos..];
+        let (polygon_outline, consumed) = parse_wkb_outline(remaining)?;
+        cursor.set_position(cursor.position() + consumed as u64);
+
+        if polygon_index == 0 {
+            outline = polygon_outline;
+        }
+    }
+
+    if outline.is_empty() {
+        return Err(FreeFrogError::Other(
+            "MultiPolygon did not contain any exterior rings".into(),
+        ));
+    }
+
+    Ok(outline)
+}
+
+fn normalize_wkb_type(raw_type: u32) -> (u32, bool) {
+    let mut geom_type = raw_type;
+    let mut has_z = false;
+
+    if (geom_type & 0x8000_0000) != 0 {
+        has_z = true;
+        geom_type &= !0x8000_0000;
+    }
+    if (geom_type & 0x4000_0000) != 0 {
+        geom_type &= !0x4000_0000;
+    }
+
+    if geom_type >= 3000 {
+        has_z = true;
+        geom_type -= 3000;
+    }
+    if geom_type >= 2000 {
+        geom_type -= 2000;
+    }
+    if geom_type >= 1000 {
+        has_z = true;
+        geom_type -= 1000;
+    }
+
+    (geom_type, has_z)
+}
+
+fn read_u8(cursor: &mut Cursor<&[u8]>) -> Result<u8> {
+    let mut buf = [0u8; 1];
+    cursor
+        .read_exact(&mut buf)
+        .map_err(|_| FreeFrogError::Other("Unexpected end of WKB data".into()))?;
+    Ok(buf[0])
+}
+
+fn read_u32(cursor: &mut Cursor<&[u8]>, little_endian: bool) -> Result<u32> {
+    let mut buf = [0u8; 4];
+    cursor
+        .read_exact(&mut buf)
+        .map_err(|_| FreeFrogError::Other("Unexpected end of WKB data".into()))?;
+    Ok(if little_endian {
+        u32::from_le_bytes(buf)
+    } else {
+        u32::from_be_bytes(buf)
+    })
+}
+
+fn read_f64(cursor: &mut Cursor<&[u8]>, little_endian: bool) -> Result<f64> {
+    let mut buf = [0u8; 8];
+    cursor
+        .read_exact(&mut buf)
+        .map_err(|_| FreeFrogError::Other("Unexpected end of WKB data".into()))?;
+    Ok(if little_endian {
+        f64::from_le_bytes(buf)
+    } else {
+        f64::from_be_bytes(buf)
+    })
+}
+
+fn parse_polygon_geojson(path: &Path) -> Result<Vec<[f64; 3]>> {
+    let source = fs::read_to_string(path)?;
+    let geojson: GeoJson = source
+        .parse()
+        .map_err(|err| FreeFrogError::Other(format!("Invalid GeoJSON: {err}")))?;
+
+    let outline = match geojson {
+        GeoJson::Geometry(geometry) => geometry_value_to_outline(&geometry.value)?,
+        GeoJson::Feature(feature) => {
+            let geometry = feature
+                .geometry
+                .ok_or_else(|| FreeFrogError::Other("GeoJSON feature does not contain geometry".into()))?;
+            geometry_value_to_outline(&geometry.value)?
+        }
+        GeoJson::FeatureCollection(collection) => {
+            let geometry = collection
+                .features
+                .iter()
+                .find_map(|feature| feature.geometry.as_ref())
+                .ok_or_else(|| FreeFrogError::Other("GeoJSON feature collection is empty".into()))?;
+            geometry_value_to_outline(&geometry.value)?
+        }
+    };
+
+    Ok(outline)
+}
+
+fn geometry_value_to_outline(value: &geojson::Value) -> Result<Vec<[f64; 3]>> {
+    match value {
+        geojson::Value::Polygon(rings) => extract_geojson_ring(rings.first()),
+        geojson::Value::MultiPolygon(polygons) => {
+            let ring = polygons.first().and_then(|poly| poly.first());
+            extract_geojson_ring(ring)
+        }
+        _ => Err(FreeFrogError::Other(
+            "GeoJSON geometry must be a Polygon or MultiPolygon".into(),
+        )),
+    }
+}
+
+fn extract_geojson_ring(ring: Option<&Vec<Vec<f64>>>) -> Result<Vec<[f64; 3]>> {
+    let ring = ring.ok_or_else(|| {
+        FreeFrogError::Other("GeoJSON polygon does not contain an exterior ring".into())
+    })?;
+
+    if ring.len() < 3 {
+        return Err(FreeFrogError::Other(
+            "GeoJSON polygon must contain at least three coordinates".into(),
+        ));
+    }
+
+    let mut outline = Vec::with_capacity(ring.len());
+    for coord in ring {
+        let easting = coord
+            .get(0)
+            .copied()
+            .ok_or_else(|| FreeFrogError::Other("GeoJSON coordinate is missing easting (x)".into()))?;
+        let northing = coord
+            .get(1)
+            .copied()
+            .ok_or_else(|| FreeFrogError::Other("GeoJSON coordinate is missing northing (y)".into()))?;
+        let elevation = coord.get(2).copied().unwrap_or(0.0);
+        outline.push([easting, northing, elevation]);
+    }
+
+    if let (Some(first), Some(last)) = (outline.first().copied(), outline.last().copied()) {
+        if first != last {
+            outline.push(first);
+        }
+    }
+
+    Ok(outline)
+}
+
+fn geometry_to_outline(geometry: &Geometry<f64>) -> Result<Vec<[f64; 3]>> {
+    match geometry {
+        Geometry::Polygon(polygon) => Ok(linestring_to_outline(polygon.exterior())),
+        Geometry::MultiPolygon(multi) => multi
+            .0
+            .first()
+            .map(|polygon| linestring_to_outline(polygon.exterior()))
+            .ok_or_else(|| FreeFrogError::Other("MultiPolygon geometry does not contain any rings".into())),
+        _ => Err(FreeFrogError::Other(
+            "License area geometry must be a polygon or multipolygon".into(),
+        )),
+    }
+}
+
+fn linestring_to_outline(line_string: &LineString<f64>) -> Vec<[f64; 3]> {
+    line_string
+        .points_iter()
+        .map(|point| [point.x(), point.y(), 0.0])
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,19 +669,14 @@ mod tests {
     fn load_project_reads_csv_data() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("demo_project");
-        fs::create_dir_all(root.join(COLLAR_DIR)).unwrap();
-        fs::create_dir_all(root.join(SURVEY_DIR)).unwrap();
-        fs::create_dir_all(root.join(ASSAY_DIR)).unwrap();
-        fs::create_dir_all(root.join(LITHO_DIR)).unwrap();
+        let license = temp.path().join("license_area.csv");
 
-        let metadata = ProjectMetadata {
-            name: "Demo".into(),
-            epsg: 32632,
-            units: "m".into(),
-        };
+        write_csv(
+            &license,
+            "EASTING,NORTHING,ELEVATION\n0,0,0\n10,0,0\n10,10,0\n0,10,0\n",
+        );
 
-        let meta_file = File::create(root.join("project.json")).unwrap();
-        serde_json::to_writer(meta_file, &metadata).unwrap();
+        create_project(&root, "Demo".into(), &license).expect("create project");
 
         write_csv(
             &root.join(COLLAR_DIR).join("collar.csv"),
@@ -245,21 +711,24 @@ mod tests {
     fn create_project_builds_structure() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("new_project");
+        let license = temp.path().join("license_area.csv");
 
-        let metadata = ProjectMetadata {
-            name: "New Project".into(),
-            epsg: 32632,
-            units: "m".into(),
-        };
+        write_csv(
+            &license,
+            "EASTING,NORTHING,ELEVATION\n0,0,0\n5,0,0\n5,5,0\n0,5,0\n",
+        );
 
-        let project = create_project(&root, metadata.clone()).expect("create project");
+        let project = create_project(&root, "New Project".into(), &license).expect("create project");
 
         assert!(root.join(COLLAR_DIR).exists());
         assert!(root.join(SURVEY_DIR).exists());
         assert!(root.join(ASSAY_DIR).exists());
         assert!(root.join(LITHO_DIR).exists());
 
-        assert_eq!(project.metadata.name, metadata.name);
+        assert_eq!(project.metadata.name, "New Project");
+        assert_eq!(project.metadata.license.outline.len(), 5);
+        assert_eq!(project.metadata.license.bounds.min, [0.0, 0.0, 0.0]);
+        assert_eq!(project.metadata.license.bounds.max, [5.0, 5.0, 0.0]);
         assert!(project.data.collars.is_empty());
     }
 }
