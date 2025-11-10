@@ -1,7 +1,51 @@
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
+use bevy_egui::EguiContexts;
 
 pub struct CameraControllerPlugin;
+
+#[derive(Component)]
+pub struct MainCamera;
+
+#[derive(Component)]
+pub struct SunLight;
+
+#[derive(Resource, Clone)]
+pub struct SunLightSettings {
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub intensity: f32,
+}
+
+#[derive(Resource, Clone)]
+pub struct MouseControlSettings {
+    pub orbit_sensitivity: f32,
+    pub zoom_sensitivity: f32,
+}
+
+#[derive(Resource, Default, Clone, Copy)]
+pub struct OrbitCameraTarget {
+    pub point: Option<Vec3>,
+}
+
+impl Default for SunLightSettings {
+    fn default() -> Self {
+        Self {
+            yaw_deg: 45.0,
+            pitch_deg: -50.0,
+            intensity: 4500.0,
+        }
+    }
+}
+
+impl Default for MouseControlSettings {
+    fn default() -> Self {
+        Self {
+            orbit_sensitivity: 0.05,
+            zoom_sensitivity: 1.0,
+        }
+    }
+}
 
 impl Plugin for CameraControllerPlugin {
     fn build(&self, app: &mut App) {
@@ -12,6 +56,7 @@ impl Plugin for CameraControllerPlugin {
 #[derive(Component)]
 pub struct CameraController {
     pub focus: Vec3,
+    pub target_focus: Vec3,
     pub distance: f32,
     pub yaw: f32,
     pub pitch: f32,
@@ -33,6 +78,7 @@ impl CameraController {
 
         Self {
             focus,
+            target_focus: focus,
             distance,
             yaw,
             pitch,
@@ -59,9 +105,22 @@ fn camera_controller_system(
     mut mouse_wheel_events: EventReader<MouseWheel>,
     mouse_buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
+    mut egui_contexts: EguiContexts,
+    orbit_target: Res<OrbitCameraTarget>,
+    mouse_settings: Res<MouseControlSettings>,
     mut query: Query<(&mut Transform, &mut CameraController)>,
 ) {
+    let ctx = egui_contexts.ctx_mut();
+    let pointer_captured =
+        ctx.wants_pointer_input() || ctx.is_pointer_over_area() || ctx.wants_keyboard_input();
+
     if query.is_empty() {
+        mouse_motion_events.clear();
+        mouse_wheel_events.clear();
+        return;
+    }
+
+    if pointer_captured {
         mouse_motion_events.clear();
         mouse_wheel_events.clear();
         return;
@@ -79,21 +138,55 @@ fn camera_controller_system(
 
     let left_held = mouse_buttons.pressed(MouseButton::Left);
     let right_held = mouse_buttons.pressed(MouseButton::Right);
+    let left_pressed = mouse_buttons.just_pressed(MouseButton::Left);
 
     for (mut transform, mut controller) in query.iter_mut() {
         let mut rotation_changed = false;
+        let mut distance_changed = false;
 
-        if left_held {
-            controller.yaw -= mouse_delta.x * controller.mouse_sensitivity;
-            controller.pitch -= mouse_delta.y * controller.mouse_sensitivity;
+        if keys.just_pressed(KeyCode::KeyD) {
+            controller.pitch = -std::f32::consts::FRAC_PI_2 + 0.05;
+            rotation_changed = true;
+        }
+        if keys.just_pressed(KeyCode::KeyS) {
+            controller.yaw = 0.0;
+            controller.pitch = -0.35;
+            rotation_changed = true;
+        }
+        if keys.just_pressed(KeyCode::KeyN) {
+            controller.yaw = std::f32::consts::PI;
+            controller.pitch = -0.35;
+            rotation_changed = true;
+        }
+        if keys.just_pressed(KeyCode::KeyW) {
+            controller.yaw = std::f32::consts::FRAC_PI_2;
+            controller.pitch = -0.35;
+            rotation_changed = true;
+        }
+        if keys.just_pressed(KeyCode::KeyE) {
+            controller.yaw = -std::f32::consts::FRAC_PI_2;
+            controller.pitch = -0.35;
             rotation_changed = true;
         }
 
-        let (movement_input, movement_active) = movement_vector(&keys);
+        if left_pressed {
+            if let Some(point) = orbit_target.point {
+                controller.target_focus = point;
+            }
+        }
 
-        if !left_held && !right_held && movement_active {
-            controller.yaw -= mouse_delta.x * controller.mouse_sensitivity;
-            controller.pitch -= mouse_delta.y * controller.mouse_sensitivity;
+        let prev_focus = controller.focus;
+        let lerp_alpha = (10.0 * time.delta_seconds()).clamp(0.0, 1.0);
+        controller.focus = controller.focus.lerp(controller.target_focus, lerp_alpha);
+        let focus_changed = controller.focus.distance(prev_focus) > 0.0001;
+
+        let orbit_speed = controller.mouse_sensitivity
+            * (controller.distance.max(1.0) / 25.0)
+            * mouse_settings.orbit_sensitivity.clamp(0.005, 1.0);
+
+        if left_held && mouse_delta.length_squared() > 0.0 {
+            controller.yaw -= mouse_delta.x * orbit_speed;
+            controller.pitch -= mouse_delta.y * orbit_speed;
             rotation_changed = true;
         }
 
@@ -102,73 +195,35 @@ fn camera_controller_system(
             std::f32::consts::FRAC_PI_2 - 0.01,
         );
 
-        if right_held {
-            controller.distance -= mouse_delta.y * controller.zoom_sensitivity;
+        let zoom_scale = mouse_settings.zoom_sensitivity.clamp(0.05, 10.0);
+
+        if right_held && mouse_delta.length_squared() > 0.0 {
+            controller.distance -= mouse_delta.y
+                * controller.zoom_sensitivity
+                * controller.distance.max(1.0)
+                * 0.02
+                * zoom_scale;
+            distance_changed = true;
         }
 
         if scroll_delta.abs() > f32::EPSILON {
-            controller.distance -= scroll_delta * controller.scroll_zoom_speed;
+            controller.distance -= scroll_delta
+                * controller.scroll_zoom_speed
+                * controller.distance.max(1.0)
+                * 0.1
+                * zoom_scale;
+            distance_changed = true;
         }
 
         controller.distance = controller
             .distance
             .clamp(controller.min_distance, controller.max_distance);
 
-        let rotation = Quat::from_euler(EulerRot::YXZ, controller.yaw, controller.pitch, 0.0);
-        let forward = rotation * -Vec3::Z;
-        let right = rotation * Vec3::X;
-        let up = Vec3::Y;
-
-        if movement_active {
-            let mut world_move =
-                forward * movement_input.z + right * movement_input.x + up * movement_input.y;
-
-            if world_move.length_squared() > 0.0 {
-                world_move = world_move.normalize();
-                let mut speed = controller.fly_speed;
-                if keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight) {
-                    speed *= controller.fast_multiplier;
-                }
-                controller.focus += world_move * speed * time.delta_seconds();
-            }
-        }
-
-        if rotation_changed || movement_active || right_held || scroll_delta.abs() > f32::EPSILON {
+        if rotation_changed || distance_changed || focus_changed {
+            let rotation = Quat::from_euler(EulerRot::YXZ, controller.yaw, controller.pitch, 0.0);
             let offset = rotation * Vec3::new(0.0, 0.0, controller.distance);
             transform.translation = controller.focus + offset;
             transform.look_at(controller.focus, Vec3::Y);
         }
     }
-}
-
-fn movement_vector(keys: &ButtonInput<KeyCode>) -> (Vec3, bool) {
-    let mut movement = Vec3::ZERO;
-    let mut active = false;
-
-    if keys.pressed(KeyCode::KeyW) {
-        movement.z -= 1.0;
-        active = true;
-    }
-    if keys.pressed(KeyCode::KeyS) {
-        movement.z += 1.0;
-        active = true;
-    }
-    if keys.pressed(KeyCode::KeyA) {
-        movement.x -= 1.0;
-        active = true;
-    }
-    if keys.pressed(KeyCode::KeyD) {
-        movement.x += 1.0;
-        active = true;
-    }
-    if keys.pressed(KeyCode::Space) {
-        movement.y += 1.0;
-        active = true;
-    }
-    if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
-        movement.y -= 1.0;
-        active = true;
-    }
-
-    (movement, active)
 }

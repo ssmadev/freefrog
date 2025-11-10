@@ -1,5 +1,6 @@
 use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssetUsages;
+use bevy::render::render_resource::Face;
 use freefrog_io::TopographyData;
 
 pub fn spawn_topography(
@@ -8,17 +9,21 @@ pub fn spawn_topography(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     topography: &TopographyData,
-) -> Option<Entity> {
+    color: Color,
+    visible: bool,
+) -> Option<(Entity, Handle<StandardMaterial>)> {
     let mesh = build_mesh(topography);
     let mesh_handle = meshes.add(mesh);
 
-    let material_handle = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.45, 0.38, 0.32),
+    let mut material = StandardMaterial {
+        base_color: color,
         perceptual_roughness: 0.9,
         metallic: 0.0,
         reflectance: 0.05,
         ..default()
-    });
+    };
+    material.cull_mode = Some(Face::Back);
+    let material_handle = materials.add(material);
 
     let translation = Vec3::new(
         topography.origin[0] as f32,
@@ -35,6 +40,11 @@ pub fn spawn_topography(
                     mesh: mesh_handle.clone(),
                     material: material_handle.clone(),
                     transform: Transform::from_translation(translation),
+                    visibility: if visible {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Hidden
+                    },
                     ..default()
                 },
             ))
@@ -42,7 +52,7 @@ pub fn spawn_topography(
         spawned = Some(entity);
     });
 
-    spawned
+    spawned.map(|entity| (entity, material_handle))
 }
 
 fn build_mesh(topography: &TopographyData) -> Mesh {
@@ -53,8 +63,13 @@ fn build_mesh(topography: &TopographyData) -> Mesh {
     let mut positions = Vec::with_capacity(width * height);
     let mut normals = vec![Vec3::ZERO; width * height];
     let mut uvs = Vec::with_capacity(width * height);
+    let mut colors = Vec::with_capacity(width * height);
     let mut indices = Vec::<u32>::new();
     let mut valid = vec![false; width * height];
+
+    let min_height = topography.min_height as f32;
+    let max_height = topography.max_height as f32;
+    let span = (max_height - min_height).max(f32::EPSILON);
 
     for y in 0..height {
         for x in 0..width {
@@ -73,6 +88,13 @@ fn build_mesh(topography: &TopographyData) -> Mesh {
                 x as f32 / (width as f32 - 1.0),
                 y as f32 / (height as f32 - 1.0),
             ]);
+            let absolute_height = if height_value.is_finite() {
+                topography.origin[1] as f32 + height_value
+            } else {
+                topography.origin[1] as f32
+            };
+            let t = ((absolute_height - min_height) / span).clamp(0.0, 1.0);
+            colors.push(gradient_color(t));
         }
     }
 
@@ -84,10 +106,10 @@ fn build_mesh(topography: &TopographyData) -> Mesh {
             let idx11 = ((y + 1) * width + (x + 1)) as u32;
 
             if valid[idx00 as usize] && valid[idx10 as usize] && valid[idx11 as usize] {
-                push_triangle(idx00, idx10, idx11, &mut indices, &mut normals, &positions);
+                push_triangle(idx00, idx11, idx10, &mut indices, &mut normals, &positions);
             }
             if valid[idx00 as usize] && valid[idx11 as usize] && valid[idx01 as usize] {
-                push_triangle(idx00, idx11, idx01, &mut indices, &mut normals, &positions);
+                push_triangle(idx00, idx01, idx11, &mut indices, &mut normals, &positions);
             }
         }
     }
@@ -113,6 +135,7 @@ fn build_mesh(topography: &TopographyData) -> Mesh {
             .collect::<Vec<_>>(),
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
     mesh.insert_indices(bevy::render::mesh::Indices::U32(indices));
     mesh
 }
@@ -135,4 +158,43 @@ fn push_triangle(
         normals[b as usize] += normal;
         normals[c as usize] += normal;
     }
+}
+
+fn gradient_color(t: f32) -> [f32; 4] {
+    let stops = [
+        (0.0, Color::srgb(0.0, 0.2, 0.5)),
+        (0.25, Color::srgb(0.0, 0.4, 0.1)),
+        (0.5, Color::srgb(0.6, 0.6, 0.0)),
+        (0.75, Color::srgb(0.6, 0.3, 0.05)),
+        (1.0, Color::srgb(0.95, 0.95, 0.95)),
+    ];
+
+    for window in stops.windows(2) {
+        let (start_t, start_color) = window[0];
+        let (end_t, end_color) = window[1];
+        if t <= end_t {
+            let span = end_t - start_t;
+            let factor = if span.abs() < f32::EPSILON {
+                0.0
+            } else {
+                ((t - start_t) / span).clamp(0.0, 1.0)
+            };
+            return mix_color(start_color, end_color, factor);
+        }
+    }
+
+    let last = stops.last().unwrap().1.to_srgba();
+    [last.red, last.green, last.blue, last.alpha]
+}
+
+fn mix_color(start: Color, end: Color, t: f32) -> [f32; 4] {
+    let a = start.to_srgba();
+    let b = end.to_srgba();
+    let lerp = |s: f32, e: f32| s + (e - s) * t;
+    [
+        lerp(a.red, b.red),
+        lerp(a.green, b.green),
+        lerp(a.blue, b.blue),
+        lerp(a.alpha, b.alpha),
+    ]
 }

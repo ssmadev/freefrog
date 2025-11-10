@@ -25,7 +25,7 @@ mod freefrog_app {
         Ok(())
     }
 
-    fn setup_camera(mut commands: Commands) {
+    fn setup_camera(mut commands: Commands, settings: Res<freefrog_viz::SunLightSettings>) {
         let transform = Transform::from_xyz(0.0, 5.0, 12.0).looking_at(Vec3::ZERO, Vec3::Y);
         let controller = freefrog_viz::CameraController::new(Vec3::ZERO, transform.translation);
 
@@ -35,16 +35,29 @@ mod freefrog_app {
                 ..default()
             },
             controller,
+            freefrog_viz::MainCamera,
         ));
-        commands.spawn(DirectionalLightBundle {
-            directional_light: DirectionalLight {
-                shadows_enabled: true,
-                illuminance: 4500.0,
+
+        let yaw = settings.yaw_deg.to_radians();
+        let pitch = settings.pitch_deg.to_radians();
+        let rotation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+        let direction = rotation * -Vec3::Z;
+        let distance = 80.0;
+        commands
+            .spawn(DirectionalLightBundle {
+                directional_light: DirectionalLight {
+                    shadows_enabled: true,
+                    illuminance: settings.intensity,
+                    ..default()
+                },
+                transform: Transform {
+                    translation: -direction.normalize_or_zero() * distance,
+                    rotation,
+                    ..default()
+                },
                 ..default()
-            },
-            transform: Transform::from_rotation(Quat::from_euler(EulerRot::XYZ, -1.2, 1.0, 0.0)),
-            ..default()
-        });
+            })
+            .insert(freefrog_viz::SunLight);
     }
 
     fn exit_on_esc(keys: Res<ButtonInput<KeyCode>>, mut exit: EventWriter<AppExit>) {

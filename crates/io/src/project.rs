@@ -1,10 +1,10 @@
-use crate::terrain::{generate_topography, TopographyData};
+use crate::terrain::TopographyData;
 use freefrog_geodata::{AssayInterval, CollarRecord, LithologyInterval, SurveyRecord};
 use geojson::GeoJson;
 use hex::decode as decode_hex;
 use rusqlite::Connection;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use shared::{push_progress_log, FreeFrogError, Result};
+use shared::{FreeFrogError, Result};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,8 @@ pub struct LicenseAreaMetadata {
     pub path: String,
     pub outline: Vec<[f64; 3]>,
     pub bounds: BoundingBox,
+    #[serde(default)]
+    pub epsg: Option<i32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,7 +130,7 @@ pub fn create_project(
         return Err(FreeFrogError::InvalidProject(target.to_path_buf()));
     }
 
-    let (mut outline, bounds) = load_license_outline(license_source)?;
+    let (mut outline, bounds, epsg) = load_license_outline(license_source)?;
 
     for dir in [COLLAR_DIR, SURVEY_DIR, ASSAY_DIR, LITHO_DIR] {
         fs::create_dir_all(target.join(dir))?;
@@ -160,18 +162,13 @@ pub fn create_project(
             path: license_filename,
             outline,
             bounds,
+            epsg,
         },
     };
 
     let meta_path = target.join(PROJECT_META_FILE);
     let meta_file = File::create(meta_path)?;
     serde_json::to_writer_pretty(meta_file, &metadata)?;
-
-    if let Err(err) = generate_topography(target, &metadata.license) {
-        push_progress_log(format!(
-            "Topography generation failed: {err}. The project will still open without terrain."
-        ));
-    }
 
     load_project(target)
 }
@@ -245,17 +242,17 @@ fn build_project_tree(root: &Path) -> Result<ProjectNode> {
     build_node(root)
 }
 
-fn load_license_outline(path: &Path) -> Result<(Vec<[f64; 3]>, BoundingBox)> {
+fn load_license_outline(path: &Path) -> Result<(Vec<[f64; 3]>, BoundingBox, Option<i32>)> {
     let extension = path
         .extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.to_ascii_lowercase())
         .ok_or_else(|| FreeFrogError::Other("License area file must have an extension".into()))?;
 
-    let outline = match extension.as_str() {
-        "csv" => parse_polygon_csv(path)?,
+    let (outline, epsg) = match extension.as_str() {
+        "csv" => (parse_polygon_csv(path)?, None),
         "gpkg" => parse_polygon_gpkg(path)?,
-        "geojson" | "json" => parse_polygon_geojson(path)?,
+        "geojson" | "json" => (parse_polygon_geojson(path)?, None),
         other => {
             return Err(FreeFrogError::Other(format!(
                 "Unsupported license area format: {}",
@@ -272,7 +269,7 @@ fn load_license_outline(path: &Path) -> Result<(Vec<[f64; 3]>, BoundingBox)> {
 
     let bounds = compute_bounds(&outline)?;
 
-    Ok((outline, bounds))
+    Ok((outline, bounds, epsg))
 }
 
 #[derive(Deserialize)]
@@ -367,15 +364,15 @@ fn parse_polygon_csv(path: &Path) -> Result<Vec<[f64; 3]>> {
     Ok(points)
 }
 
-fn parse_polygon_gpkg(path: &Path) -> Result<Vec<[f64; 3]>> {
+fn parse_polygon_gpkg(path: &Path) -> Result<(Vec<[f64; 3]>, Option<i32>)> {
     let conn = Connection::open(path)
         .map_err(|err| FreeFrogError::Other(format!("Failed to open GeoPackage: {err}")))?;
-    let (table, geom_column) = find_feature_table(&conn)?;
+    let info = find_feature_table(&conn)?;
 
     let sql = format!(
         "SELECT hex({geom}) FROM {table} LIMIT 1",
-        geom = geom_column,
-        table = table
+        geom = info.geom_column,
+        table = info.table
     );
     let blob_hex: String = conn
         .query_row(&sql, [], |row| row.get(0))
@@ -390,10 +387,17 @@ fn parse_polygon_gpkg(path: &Path) -> Result<Vec<[f64; 3]>> {
     let blob = decode_hex(blob_hex)
         .map_err(|err| FreeFrogError::Other(format!("Invalid GeoPackage geometry blob: {err}")))?;
 
-    parse_gpkg_geometry(&blob)
+    let outline = parse_gpkg_geometry(&blob)?;
+    Ok((outline, info.epsg))
 }
 
-fn find_feature_table(conn: &Connection) -> Result<(String, String)> {
+struct GpkgLayerInfo {
+    table: String,
+    geom_column: String,
+    epsg: Option<i32>,
+}
+
+fn find_feature_table(conn: &Connection) -> Result<GpkgLayerInfo> {
     let table: String = conn
         .query_row(
             "SELECT table_name FROM gpkg_contents WHERE data_type = 'features' ORDER BY last_change DESC LIMIT 1",
@@ -416,7 +420,41 @@ fn find_feature_table(conn: &Connection) -> Result<(String, String)> {
             FreeFrogError::Other(format!("Failed to read geometry column metadata: {err}"))
         })?;
 
-    Ok((table, geom_column))
+    let srid: Option<i32> = conn
+        .query_row(
+            "SELECT srs_id FROM gpkg_geometry_columns WHERE table_name = ?1 LIMIT 1",
+            [&table],
+            |row| row.get(0),
+        )
+        .ok();
+
+    let epsg = if let Some(srs_id) = srid {
+        conn.query_row(
+            "SELECT organization, organization_coordsys_id FROM gpkg_spatial_ref_sys WHERE srs_id = ?1 LIMIT 1",
+            [srs_id],
+            |row| {
+                let org: String = row.get(0)?;
+                let code: i32 = row.get(1)?;
+                Ok((org, code))
+            },
+        )
+        .ok()
+        .and_then(|(org, code)| {
+            if org.eq_ignore_ascii_case("EPSG") {
+                Some(code)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    Ok(GpkgLayerInfo {
+        table,
+        geom_column,
+        epsg,
+    })
 }
 
 fn parse_gpkg_geometry(blob: &[u8]) -> Result<Vec<[f64; 3]>> {

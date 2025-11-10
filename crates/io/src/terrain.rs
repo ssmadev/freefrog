@@ -1,13 +1,20 @@
 use crate::project::LicenseAreaMetadata;
 use geo::{Contains, LineString, Polygon};
 use proj::Coord;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, Response};
+use reqwest::cookie::Jar;
+use reqwest::header::LOCATION;
+use reqwest::redirect::Policy;
+use reqwest::StatusCode;
+use reqwest::Url;
 use serde_json::json;
-use shared::{push_progress_log, FreeFrogError, Result};
+use shared::{push_progress_log, request_earthdata_login_prompt, FreeFrogError, Result};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use utm::lat_lon_to_zone_number;
 
 const TILE_SAMPLES: usize = 3601;
 const TILE_POINTS: usize = TILE_SAMPLES * TILE_SAMPLES;
@@ -24,10 +31,52 @@ pub struct TopographyData {
     pub heights: Vec<f32>,
 }
 
+impl TopographyData {
+    /// Sample absolute elevation (in metres AMSL) at the given easting/northing.
+    pub fn sample_height(&self, easting: f64, northing: f64) -> Option<f32> {
+        let resolution = self.resolution as f64;
+        let local_x = (easting - self.origin[0]) / resolution;
+        let local_z = (northing - self.origin[2]) / resolution;
+
+        if local_x.is_nan()
+            || local_z.is_nan()
+            || local_x < 0.0
+            || local_z < 0.0
+            || local_x > (self.grid_size[0] - 1) as f64
+            || local_z > (self.grid_size[1] - 1) as f64
+        {
+            return None;
+        }
+
+        let col0 = local_x.floor() as usize;
+        let row0 = local_z.floor() as usize;
+        let col1 = (col0 + 1).min(self.grid_size[0] - 1);
+        let row1 = (row0 + 1).min(self.grid_size[1] - 1);
+
+        let tx = (local_x - col0 as f64) as f32;
+        let tz = (local_z - row0 as f64) as f32;
+
+        let h00 = self.heights[row0 * self.grid_size[0] + col0];
+        let h10 = self.heights[row0 * self.grid_size[0] + col1];
+        let h01 = self.heights[row1 * self.grid_size[0] + col0];
+        let h11 = self.heights[row1 * self.grid_size[0] + col1];
+
+        if !(h00.is_finite() && h10.is_finite() && h01.is_finite() && h11.is_finite()) {
+            return None;
+        }
+
+        let h0 = h00 * (1.0 - tx) + h10 * tx;
+        let h1 = h01 * (1.0 - tx) + h11 * tx;
+        let relative = h0 * (1.0 - tz) + h1 * tz;
+
+        Some(self.origin[1] as f32 + relative)
+    }
+}
+
 pub fn generate_topography(project_root: &Path, license: &LicenseAreaMetadata) -> Result<()> {
     push_progress_log("Preparing SRTM topography generation…");
 
-    let transformer = CoordinateTransformer::detect(&license.outline)?;
+    let transformer = CoordinateTransformer::detect(&license.outline, license.epsg)?;
     push_progress_log(transformer.description());
 
     let topo_dir = project_root.join("topography");
@@ -69,6 +118,16 @@ pub fn generate_topography(project_root: &Path, license: &LicenseAreaMetadata) -
     Ok(())
 }
 
+pub fn remove_topography(project_root: &Path) -> Result<()> {
+    let topo_dir = project_root.join("topography");
+    if topo_dir.exists() {
+        fs::remove_dir_all(&topo_dir).map_err(|err| {
+            FreeFrogError::Other(format!("Failed to remove existing topography cache: {err}"))
+        })?;
+    }
+    Ok(())
+}
+
 fn polygon_from_outline(outline: &[[f64; 3]]) -> Result<Polygon<f64>> {
     if outline.len() < 3 {
         return Err(FreeFrogError::Other(
@@ -100,6 +159,7 @@ fn build_heightmap(
     let mut heights = vec![f32::NAN; width * height];
     let mut min_height = f32::MAX;
     let mut max_height = f32::MIN;
+    let mut found_sample = false;
 
     for iy in 0..height {
         let y = origin_y + iy as f64 * TARGET_RESOLUTION_METERS;
@@ -123,6 +183,7 @@ fn build_heightmap(
             if let Some(height_val) = sample_height(lat, lon, tiles) {
                 heights[idx] = height_val;
                 if height_val.is_finite() {
+                    found_sample = true;
                     min_height = min_height.min(height_val);
                     max_height = max_height.max(height_val);
                 }
@@ -130,24 +191,32 @@ fn build_heightmap(
         }
     }
 
-    if !min_height.is_finite() || !max_height.is_finite() {
-        return Err(FreeFrogError::Other(
-            "Failed to compute any valid elevation samples for the licence area".into(),
-        ));
+    if !found_sample {
+        push_progress_log(
+            "No valid SRTM samples found inside the licence area; creating a flat surface at 0 m.",
+        );
+        for value in heights.iter_mut() {
+            *value = 0.0;
+        }
+        min_height = 0.0;
+        max_height = 0.0;
     }
+
+    let base_height = min_height;
+    let peak_height = max_height;
 
     for value in heights.iter_mut() {
         if value.is_finite() {
-            *value -= min_height;
+            *value -= base_height;
         }
     }
 
     Ok(TopographyData {
         grid_size: [width, height],
         resolution: TARGET_RESOLUTION_METERS as f32,
-        origin: [origin_x, min_height as f64, origin_y],
-        min_height,
-        max_height,
+        origin: [origin_x, base_height as f64, origin_y],
+        min_height: base_height,
+        max_height: peak_height,
         heights,
     })
 }
@@ -186,22 +255,37 @@ fn store_topography(topo_dir: &Path, data: &TopographyData) -> Result<()> {
 
 struct Downloader {
     client: Client,
+    auth_client: Client,
+    _cookie_jar: Arc<Jar>,
     username: Option<String>,
     password: Option<String>,
 }
 
 impl Downloader {
     fn new() -> Result<Self> {
+        let jar = Arc::new(Jar::default());
         let client = Client::builder()
             .user_agent("FreeFrog GEO SRTM Downloader")
+            .cookie_provider(Arc::clone(&jar))
+            .redirect(Policy::limited(10))
             .build()
             .map_err(|err| {
                 FreeFrogError::Other(format!("Failed to initialise HTTP client: {err}"))
+            })?;
+        let auth_client = Client::builder()
+            .user_agent("FreeFrog GEO SRTM Downloader")
+            .cookie_provider(Arc::clone(&jar))
+            .redirect(Policy::none())
+            .build()
+            .map_err(|err| {
+                FreeFrogError::Other(format!("Failed to initialise Earthdata auth client: {err}"))
             })?;
         let username = std::env::var("EARTHDATA_USERNAME").ok();
         let password = std::env::var("EARTHDATA_PASSWORD").ok();
         Ok(Self {
             client,
+            auth_client,
+            _cookie_jar: jar,
             username,
             password,
         })
@@ -242,9 +326,17 @@ impl Downloader {
             "https://e4ftl01.cr.usgs.gov/MEASURES/SRTMGL1.003/2000.02.11/{tile}.SRTMGL1.hgt.zip",
             tile = tile_name
         );
-        if let Ok(bytes) = self.request_bytes(&nasa_url, true) {
-            if let Ok(path) = unzip_hgt(&bytes, target) {
-                return Ok(path);
+        match self.request_bytes(&nasa_url, true) {
+            Ok(bytes) => match unzip_hgt(&bytes, target) {
+                Ok(path) => return Ok(path),
+                Err(err) => {
+                    push_progress_log(format!(
+                        "NASA SRTM tile {tile_name} download succeeded but extraction failed: {err}"
+                    ));
+                }
+            },
+            Err(err) => {
+                push_progress_log(format!("NASA SRTM tile {tile_name} download failed: {err}"));
             }
         }
 
@@ -259,6 +351,7 @@ impl Downloader {
             tile = tile_name
         );
         let bytes = self.request_bytes(&s3_url, false).map_err(|err| {
+            push_progress_log(format!("AWS mirror download failed for {tile_name}: {err}"));
             FreeFrogError::Other(format!(
                 "Failed to download {tile_name} from SRTM mirrors: {err}"
             ))
@@ -267,25 +360,142 @@ impl Downloader {
     }
 
     fn request_bytes(&self, url: &str, allow_auth: bool) -> Result<Vec<u8>> {
-        let mut request = self.client.get(url);
-        if allow_auth {
-            if let (Some(username), Some(password)) = (&self.username, &self.password) {
-                request = request.basic_auth(username, Some(password));
-            }
+        let mut response = self.send_request(url, allow_auth)?;
+
+        if allow_auth
+            && (response.status() == StatusCode::UNAUTHORIZED
+                || response
+                    .url()
+                    .domain()
+                    .is_some_and(|domain| domain == "urs.earthdata.nasa.gov"))
+        {
+            self.ensure_session(url)?;
+            response = self.send_request(url, allow_auth)?;
         }
-        let response = request
-            .send()
-            .map_err(|err| FreeFrogError::Other(format!("Request to {url} failed: {err}")))?;
+
+        if allow_auth && response.status() == StatusCode::UNAUTHORIZED {
+            request_earthdata_login_prompt(
+                "Earthdata rejected the credentials. Update them and rerun the toolbox action.",
+            );
+            return Err(FreeFrogError::Other(format!(
+                "Earthdata authentication failed for {url}"
+            )));
+        }
+
+        if allow_auth
+            && response
+                .url()
+                .domain()
+                .is_some_and(|domain| domain == "urs.earthdata.nasa.gov")
+        {
+            request_earthdata_login_prompt(
+                "Earthdata redirected to the login portal. Sign in and retry the download.",
+            );
+            return Err(FreeFrogError::Other(
+                "Earthdata redirected to the login page.".into(),
+            ));
+        }
+
         if !response.status().is_success() {
             return Err(FreeFrogError::Other(format!(
                 "Server responded with {} for {url}",
                 response.status()
             )));
         }
+
         response
             .bytes()
             .map(|bytes| bytes.to_vec())
             .map_err(|err| FreeFrogError::Other(format!("Failed reading response body: {err}")))
+    }
+
+    fn send_request(&self, url: &str, allow_auth: bool) -> Result<Response> {
+        let mut request = self.client.get(url);
+        if allow_auth {
+            match (&self.username, &self.password) {
+                (Some(username), Some(password)) => {
+                    request = request.basic_auth(username, Some(password));
+                }
+                _ => {
+                    request_earthdata_login_prompt(
+                        "Earthdata credentials are missing. Provide them to download SRTM tiles.",
+                    );
+                    return Err(FreeFrogError::Other(
+                        "Earthdata credentials are not configured.".into(),
+                    ));
+                }
+            }
+        }
+        request
+            .send()
+            .map_err(|err| FreeFrogError::Other(format!("Request to {url} failed: {err}")))
+    }
+
+    fn ensure_session(&self, url: &str) -> Result<()> {
+        let username = self.username.as_ref().ok_or_else(|| {
+            request_earthdata_login_prompt(
+                "Earthdata credentials are required to download SRTM tiles.",
+            );
+            FreeFrogError::Other("Earthdata credentials are missing.".into())
+        })?;
+        let password = self.password.as_ref().ok_or_else(|| {
+            request_earthdata_login_prompt(
+                "Earthdata credentials are required to download SRTM tiles.",
+            );
+            FreeFrogError::Other("Earthdata credentials are missing.".into())
+        })?;
+
+        let asset_url = Url::parse(url)
+            .map_err(|err| FreeFrogError::Other(format!("Invalid tile URL: {err}")))?;
+
+        let mut response = self
+            .auth_client
+            .get(asset_url.clone())
+            .send()
+            .map_err(|err| FreeFrogError::Other(format!("Earthdata auth request failed: {err}")))?;
+
+        if response.status().is_success() {
+            return Ok(()); // already authorised
+        }
+
+        let authorize_url = self
+            .follow_redirect(&response)
+            .ok_or_else(|| FreeFrogError::Other("Earthdata did not redirect to login.".into()))?;
+
+        response = self
+            .auth_client
+            .get(authorize_url.clone())
+            .basic_auth(username, Some(password))
+            .send()
+            .map_err(|err| {
+                FreeFrogError::Other(format!("Earthdata authorization failed: {err}"))
+            })?;
+
+        let callback_url = self.follow_redirect(&response).ok_or_else(|| {
+            FreeFrogError::Other("Earthdata authorization did not continue.".into())
+        })?;
+
+        response = self
+            .auth_client
+            .get(callback_url.clone())
+            .send()
+            .map_err(|err| FreeFrogError::Other(format!("Earthdata callback failed: {err}")))?;
+
+        let _final_url = self.follow_redirect(&response).ok_or_else(|| {
+            FreeFrogError::Other("Earthdata callback did not return to the dataset.".into())
+        })?;
+
+        push_progress_log("Earthdata authentication successful.");
+        Ok(())
+    }
+
+    fn follow_redirect(&self, response: &Response) -> Option<Url> {
+        if let Some(location) = response.headers().get(LOCATION) {
+            if let Ok(location_str) = location.to_str() {
+                return response.url().join(location_str).ok();
+            }
+        }
+        None
     }
 }
 
@@ -387,13 +597,19 @@ fn parse_tile_name(path: &Path) -> Result<(i32, i32)> {
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| FreeFrogError::Other("Invalid SRTM tile filename".into()))?;
-    let lat = parse_tile_coord(&stem[0..3])?;
-    let lon = parse_tile_coord(&stem[3..6])?;
+    if stem.len() < 5 {
+        return Err(FreeFrogError::Other(format!(
+            "Unexpected SRTM tile name: {stem}"
+        )));
+    }
+    let (lat_token, lon_token) = stem.split_at(3);
+    let lat = parse_tile_coord(lat_token)?;
+    let lon = parse_tile_coord(lon_token)?;
     Ok((lat, lon))
 }
 
 fn parse_tile_coord(token: &str) -> Result<i32> {
-    if token.len() != 3 {
+    if token.len() < 3 {
         return Err(FreeFrogError::Other(format!(
             "Unexpected tile token: {token}"
         )));
@@ -494,7 +710,22 @@ enum CoordinateSystem {
 }
 
 impl CoordinateTransformer {
-    fn detect(outline: &[[f64; 3]]) -> Result<Self> {
+    fn detect(outline: &[[f64; 3]], epsg: Option<i32>) -> Result<Self> {
+        if let Some(code) = epsg {
+            let code_str = format!("EPSG:{}", code);
+            if let (Ok(to_wgs84), Ok(_)) = (
+                proj::Proj::new_known_crs(&code_str, "EPSG:4326", None),
+                proj::Proj::new_known_crs("EPSG:4326", &code_str, None),
+            ) {
+                return Ok(Self {
+                    system: CoordinateSystem::Projected {
+                        to_wgs84,
+                        description: format!("Detected licence CRS as {code_str}"),
+                    },
+                });
+            }
+        }
+
         if outline
             .iter()
             .all(|p| p[0].abs() <= 180.0 && p[1].abs() <= 90.0)
@@ -518,6 +749,14 @@ impl CoordinateTransformer {
                     if let Ok(result) = to_wgs84.convert((sample[0], sample[1])) {
                         let lon = result.x();
                         let lat = result.y();
+                        let derived_zone = lat_lon_to_zone_number(lat, lon);
+                        if derived_zone != zone as u8 {
+                            continue;
+                        }
+                        let derived_label = if lat >= 0.0 { "north" } else { "south" };
+                        if derived_label != label {
+                            continue;
+                        }
                         if let Ok(roundtrip) = from_wgs84.convert((lon, lat)) {
                             if (roundtrip.x() - sample[0]).abs() < 1.0
                                 && (roundtrip.y() - sample[1]).abs() < 1.0
