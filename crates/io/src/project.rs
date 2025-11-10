@@ -1,4 +1,5 @@
 use crate::terrain::TopographyData;
+use chrono::Local;
 use freefrog_geodata::{AssayInterval, CollarRecord, LithologyInterval, SurveyRecord};
 use geojson::GeoJson;
 use hex::decode as decode_hex;
@@ -8,6 +9,7 @@ use shared::{FreeFrogError, Result};
 use std::fs::{self, File};
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use zip::{write::FileOptions, CompressionMethod, ZipWriter};
 
 const COLLAR_DIR: &str = "COLLAR";
 const SURVEY_DIR: &str = "SURVEY";
@@ -171,6 +173,113 @@ pub fn create_project(
     serde_json::to_writer_pretty(meta_file, &metadata)?;
 
     load_project(target)
+}
+
+pub fn create_project_checkpoint(root: impl AsRef<Path>, label: Option<&str>) -> Result<PathBuf> {
+    let root = root.as_ref();
+    if !root.exists() || !root.is_dir() {
+        return Err(FreeFrogError::InvalidProject(root.to_path_buf()));
+    }
+
+    let checkpoints_dir = root.join("checkpoints");
+    fs::create_dir_all(&checkpoints_dir)?;
+
+    let timestamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let slug = label.and_then(|raw| {
+        let slug = sanitize_checkpoint_label(raw);
+        if slug.is_empty() {
+            None
+        } else {
+            Some(slug)
+        }
+    });
+
+    let filename = if let Some(slug) = slug {
+        format!("checkpoint-{}-{}.zip", timestamp, slug)
+    } else {
+        format!("checkpoint-{}.zip", timestamp)
+    };
+    let archive_path = checkpoints_dir.join(filename);
+
+    let file = File::create(&archive_path)?;
+    let mut writer = ZipWriter::new(file);
+    let options = FileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    add_path_to_zip(root, root, &mut writer, options)?;
+    writer.finish().map_err(|err| {
+        FreeFrogError::Other(format!("Failed to finalise checkpoint archive: {err}"))
+    })?;
+
+    Ok(archive_path)
+}
+
+fn sanitize_checkpoint_label(label: &str) -> String {
+    let mut slug = String::new();
+    let mut pending_dash = false;
+
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if pending_dash && !slug.is_empty() {
+                slug.push('-');
+            }
+            slug.push(ch.to_ascii_lowercase());
+            pending_dash = false;
+        } else if !slug.is_empty() {
+            pending_dash = true;
+        }
+    }
+
+    slug.trim_matches('-').to_string()
+}
+
+fn add_path_to_zip(
+    root: &Path,
+    current: &Path,
+    writer: &mut ZipWriter<File>,
+    options: FileOptions,
+) -> Result<()> {
+    let metadata = fs::metadata(current)?;
+    let relative = current.strip_prefix(root).unwrap_or(current);
+
+    if metadata.is_dir() {
+        if relative.components().next().is_some() {
+            if relative.starts_with("checkpoints") {
+                return Ok(());
+            }
+            let mut name = path_to_zip_string(relative);
+            if !name.ends_with('/') {
+                name.push('/');
+            }
+            writer.add_directory(name, options.clone()).map_err(|err| {
+                FreeFrogError::Other(format!("Failed to add directory to checkpoint: {err}"))
+            })?;
+        }
+
+        for entry in fs::read_dir(current)? {
+            let entry = entry?;
+            add_path_to_zip(root, &entry.path(), writer, options.clone())?;
+        }
+    } else if !relative.starts_with("checkpoints") {
+        let name = path_to_zip_string(relative);
+        writer.start_file(name, options).map_err(|err| {
+            FreeFrogError::Other(format!("Failed to add file to checkpoint: {err}"))
+        })?;
+        let mut file = File::open(current)?;
+        std::io::copy(&mut file, writer)?;
+    }
+
+    Ok(())
+}
+
+fn path_to_zip_string(path: &Path) -> String {
+    let mut result = String::new();
+    for (idx, component) in path.components().enumerate() {
+        if idx > 0 {
+            result.push('/');
+        }
+        result.push_str(&component.as_os_str().to_string_lossy());
+    }
+    result
 }
 
 fn read_csv_dir<T>(dir: &Path) -> Result<Vec<T>>

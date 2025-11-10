@@ -1,6 +1,7 @@
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
 use bevy_egui::EguiContexts;
+use serde::{Deserialize, Serialize};
 
 pub struct CameraControllerPlugin;
 
@@ -10,14 +11,14 @@ pub struct MainCamera;
 #[derive(Component)]
 pub struct SunLight;
 
-#[derive(Resource, Clone)]
+#[derive(Resource, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SunLightSettings {
     pub yaw_deg: f32,
     pub pitch_deg: f32,
     pub intensity: f32,
 }
 
-#[derive(Resource, Clone)]
+#[derive(Resource, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MouseControlSettings {
     pub orbit_sensitivity: f32,
     pub zoom_sensitivity: f32,

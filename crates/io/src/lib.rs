@@ -4,7 +4,7 @@ pub mod project;
 pub mod terrain;
 
 pub use project::{
-    create_project, load_project, Project, ProjectData, ProjectMetadata, ProjectNode,
-    ProjectNodeKind,
+    create_project, create_project_checkpoint, load_project, Project, ProjectData, ProjectMetadata,
+    ProjectNode, ProjectNodeKind,
 };
 pub use terrain::{remove_topography, TopographyData};

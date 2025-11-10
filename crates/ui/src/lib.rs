@@ -3,7 +3,9 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::{egui, EguiContexts};
 use directories::ProjectDirs;
 use egui::epaint::Hsva;
-use freefrog_io::project::{create_project, load_project, BoundingBox, Project};
+use freefrog_io::project::{
+    create_project, create_project_checkpoint, load_project, BoundingBox, Project,
+};
 use freefrog_io::remove_topography;
 use freefrog_io::terrain::generate_topography;
 use freefrog_io::TopographyData;
@@ -44,6 +46,7 @@ pub struct ProjectSession {
     pub status: Option<String>,
     pub console: VecDeque<String>,
     pub generating_topography: bool,
+    pub saving_checkpoint: bool,
     storage_path: Option<PathBuf>,
 }
 
@@ -375,6 +378,12 @@ struct GenerateTopographyRequest {
     project_root: PathBuf,
 }
 
+#[derive(Event)]
+struct SaveCheckpointRequest {
+    project_root: PathBuf,
+    label: Option<String>,
+}
+
 impl Plugin for FreeFrogUiPlugin {
     fn build(&self, app: &mut App) {
         app.insert_state(UiState::Splash)
@@ -389,6 +398,7 @@ impl Plugin for FreeFrogUiPlugin {
             .add_event::<ZoomToNodeRequest>()
             .add_event::<DeleteSceneNodeRequest>()
             .add_event::<GenerateTopographyRequest>()
+            .add_event::<SaveCheckpointRequest>()
             .add_systems(OnEnter(UiState::Splash), reset_splash_timer)
             .add_systems(
                 Update,
@@ -412,6 +422,7 @@ impl Plugin for FreeFrogUiPlugin {
                 (
                     handle_delete_scene_node,
                     handle_generate_topography,
+                    handle_save_checkpoint,
                     sync_workspace_scene,
                     handle_zoom_to_node,
                     apply_scene_layers,
@@ -1011,6 +1022,53 @@ fn handle_delete_scene_node(
     }
 }
 
+fn handle_save_checkpoint(
+    mut events: EventReader<SaveCheckpointRequest>,
+    mut session: ResMut<ProjectSession>,
+) {
+    let mut request = None;
+    for event in events.read() {
+        request = Some((event.project_root.clone(), event.label.clone()));
+    }
+
+    let Some((project_root, label)) = request else {
+        return;
+    };
+
+    if session.saving_checkpoint {
+        session.push_log("Checkpoint save already in progress; skipping duplicate request.");
+        return;
+    }
+
+    let Some(current_root) = session.current.as_ref().map(|project| project.root.clone()) else {
+        session.push_log("Cannot save checkpoint: no project is loaded.");
+        return;
+    };
+
+    if current_root != project_root {
+        session.push_log("Checkpoint request ignored: project has changed.");
+        return;
+    }
+
+    session.saving_checkpoint = true;
+    session.status = Some("Saving checkpoint…".into());
+    session.push_log("Saving project checkpoint…");
+
+    match create_project_checkpoint(&project_root, label.as_deref()) {
+        Ok(path) => {
+            session.push_log(format!("Checkpoint saved: {}", path.display()));
+            session.status = Some("Checkpoint saved.".into());
+        }
+        Err(err) => {
+            let message = human_error(err);
+            session.push_log(format!("Failed to save checkpoint: {message}"));
+            session.status = Some(format!("Failed to save checkpoint: {message}"));
+        }
+    }
+
+    session.saving_checkpoint = false;
+}
+
 fn workspace_ui(
     mut contexts: EguiContexts,
     mut session: ResMut<ProjectSession>,
@@ -1024,6 +1082,7 @@ fn workspace_ui(
     mut topo_events: EventWriter<GenerateTopographyRequest>,
     mut sun_settings: ResMut<SunLightSettings>,
     mut mouse_settings: ResMut<MouseControlSettings>,
+    mut save_events: EventWriter<SaveCheckpointRequest>,
     mut orbit_target: ResMut<OrbitCameraTarget>,
     camera_query: Query<(&GlobalTransform, &Camera, &CameraController), With<MainCamera>>,
     window_query: Query<&Window, With<PrimaryWindow>>,
@@ -1055,10 +1114,22 @@ fn workspace_ui(
                     ui.close_menu();
                 }
                 if ui.button("Save").clicked() {
-                    session.status = Some(
-                        "Saving workflow is not yet implemented; coming in a future release."
-                            .into(),
-                    );
+                    if let Some(project) = session.current.as_ref() {
+                        let project_root = project.root.clone();
+                        if session.saving_checkpoint {
+                            session.status = Some("Checkpoint save already in progress.".into());
+                            session.push_log("Checkpoint save already in progress.");
+                        } else {
+                            session.status = Some("Saving checkpoint…".into());
+                            session.push_log("Save menu: Saving project checkpoint…");
+                            save_events.send(SaveCheckpointRequest {
+                                project_root,
+                                label: None,
+                            });
+                        }
+                    } else {
+                        session.status = Some("No project is loaded; nothing to save.".into());
+                    }
                     ui.close_menu();
                 }
             });

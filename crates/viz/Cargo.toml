@@ -10,4 +10,5 @@ anyhow = { workspace = true }
 bevy = { workspace = true }
 shared = { path = "../../shared" }
 freefrog_io = { path = "../io" }
+serde = { workspace = true }
 bevy_egui = { workspace = true }

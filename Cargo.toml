@@ -25,6 +25,7 @@ project = "FreeFrog GEO"
 anyhow = "1"
 bevy = "0.14.2"
 bevy_egui = "0.29"
+chrono = { version = "0.4.38", default-features = false, features = ["std", "clock"] }
 csv = "1"
 directories = "5"
 geo-types = "0.7"
