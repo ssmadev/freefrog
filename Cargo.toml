@@ -15,11 +15,11 @@ name = "freefrog_geo"
 edition = "2021"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
-authors = ["FreeFrog GEO Contributors"]
-description = "FreeFrog GEO: code-first 3D drilling planning and geological modeling toolkit"
+authors = ["GeoSeek Greenfield Contributors"]
+description = "Geoseek Greenfield: code-first 3D drilling planning and geological modeling toolkit"
 
 [workspace.metadata]
-project = "FreeFrog GEO"
+project = "Geoseek Greenfield"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -48,3 +48,6 @@ utm = "0.1.6"
 geo = { version = "0.27", features = ["use-serde"] }
 proj = { version = "0.27", features = ["bundled_proj"] }
 webbrowser = "1.0"
+image = { version = "0.24", default-features = false, features = ["png"] }
+once_cell = "1.19"
+winit = { version = "0.30", default-features = false }

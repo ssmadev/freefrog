@@ -38,15 +38,19 @@ impl TopographyData {
         let local_x = (easting - self.origin[0]) / resolution;
         let local_z = (northing - self.origin[2]) / resolution;
 
-        if local_x.is_nan()
-            || local_z.is_nan()
-            || local_x < 0.0
-            || local_z < 0.0
-            || local_x > (self.grid_size[0] - 1) as f64
-            || local_z > (self.grid_size[1] - 1) as f64
-        {
+        if local_x.is_nan() || local_z.is_nan() {
             return None;
         }
+
+        let max_x = (self.grid_size[0] - 1) as f64;
+        let max_z = (self.grid_size[1] - 1) as f64;
+
+        if local_x < -1e-3 || local_z < -1e-3 || local_x > max_x + 1e-3 || local_z > max_z + 1e-3 {
+            return None;
+        }
+
+        let local_x = local_x.clamp(0.0, max_x);
+        let local_z = local_z.clamp(0.0, max_z);
 
         let col0 = local_x.floor() as usize;
         let row0 = local_z.floor() as usize;
@@ -265,7 +269,7 @@ impl Downloader {
     fn new() -> Result<Self> {
         let jar = Arc::new(Jar::default());
         let client = Client::builder()
-            .user_agent("FreeFrog GEO SRTM Downloader")
+            .user_agent("Geoseek Greenfield SRTM Downloader")
             .cookie_provider(Arc::clone(&jar))
             .redirect(Policy::limited(10))
             .build()
@@ -273,7 +277,7 @@ impl Downloader {
                 FreeFrogError::Other(format!("Failed to initialise HTTP client: {err}"))
             })?;
         let auth_client = Client::builder()
-            .user_agent("FreeFrog GEO SRTM Downloader")
+            .user_agent("Geoseek Greenfield SRTM Downloader")
             .cookie_provider(Arc::clone(&jar))
             .redirect(Policy::none())
             .build()

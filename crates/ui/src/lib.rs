@@ -1,8 +1,54 @@
+fn load_logo_texture(
+    ctx: &egui::Context,
+    cache: &mut LogoTexture,
+    alpha: f32,
+    key: &'static str,
+) -> (egui::TextureId, egui::Vec2) {
+    let needs_reload = cache
+        .handle
+        .as_ref()
+        .map_or(true, |_| (cache.alpha - alpha).abs() > f32::EPSILON);
+
+    if needs_reload {
+        let (rgba, width, height) = branding::ui_logo_rgba(alpha);
+        let mut image = egui::ColorImage::new(
+            [width as usize, height as usize],
+            egui::Color32::TRANSPARENT,
+        );
+        for (idx, pixel) in image.pixels.iter_mut().enumerate() {
+            let base = idx * 4;
+            *pixel = egui::Color32::from_rgba_unmultiplied(
+                rgba[base],
+                rgba[base + 1],
+                rgba[base + 2],
+                rgba[base + 3],
+            );
+        }
+        let handle = ctx.load_texture(
+            key,
+            egui::ImageData::Color(image.into()),
+            egui::TextureOptions::LINEAR,
+        );
+        cache.handle = Some(handle);
+        cache.size = egui::vec2(width as f32, height as f32);
+        cache.alpha = alpha;
+    }
+
+    let handle = cache
+        .handle
+        .as_ref()
+        .expect("logo texture should be loaded");
+    (handle.id(), cache.size)
+}
+
+use bevy::math::primitives::{Cuboid, Cylinder, Sphere};
 use bevy::prelude::*;
+use bevy::render::alpha::AlphaMode;
 use bevy::window::PrimaryWindow;
 use bevy_egui::{egui, EguiContexts};
 use directories::ProjectDirs;
-use egui::epaint::Hsva;
+use egui::{epaint::Hsva, TextureHandle};
+use freefrog_geodata::{CollarRecord, SurveyRecord};
 use freefrog_io::project::{
     create_project, create_project_checkpoint, load_project, BoundingBox, Project,
 };
@@ -14,14 +60,27 @@ use freefrog_viz::{
     OrbitCameraTarget, SunLightSettings,
 };
 use serde::{Deserialize, Serialize};
-use shared::{drain_progress_logs, take_earthdata_login_prompt, FreeFrogError};
-use std::collections::{HashMap, VecDeque};
+use serde_json;
+use shared::{
+    branding::{self, PRODUCT_NAME, PRODUCT_SHORT, STORAGE_APP_NAME, STORAGE_DOMAIN, STORAGE_ORG},
+    drain_progress_logs,
+    drilling::{
+        CollarLocation, Drillhole, DrillholeStatus, DrillingCrew, DrillingProject, Rig,
+        ShiftLength, ShiftPlan, ShiftSlot,
+    },
+    take_earthdata_login_prompt, FreeFrogError,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const LEGACY_STORAGE_ORG: &str = "FreeFrog";
+const LEGACY_STORAGE_APP: &str = "FreeFrog GEO";
+const DRILLING_DATA_FILE: &str = "drilling.json";
 
-pub struct FreeFrogUiPlugin;
+pub struct GeoseekUiPlugin;
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash, States)]
 pub enum UiState {
@@ -56,7 +115,7 @@ impl ProjectSession {
     fn load() -> Self {
         let mut session = ProjectSession::default();
 
-        if let Some(dirs) = ProjectDirs::from("com", "FreeFrog", "FreeFrog GEO") {
+        if let Some(dirs) = ProjectDirs::from(STORAGE_DOMAIN, STORAGE_ORG, STORAGE_APP_NAME) {
             let data_dir = dirs.data_local_dir().to_path_buf();
             let _ = fs::create_dir_all(&data_dir);
             let storage_path = data_dir.join("recent_projects.json");
@@ -65,6 +124,22 @@ impl ProjectSession {
             if let Ok(file) = File::open(&storage_path) {
                 if let Ok(recent) = serde_json::from_reader::<_, Vec<PathBuf>>(file) {
                     session.recent = recent.into_iter().filter(|path| path.exists()).collect();
+                }
+            }
+        }
+
+        if session.recent.is_empty() {
+            if let Some(legacy_dirs) =
+                ProjectDirs::from(STORAGE_DOMAIN, LEGACY_STORAGE_ORG, LEGACY_STORAGE_APP)
+            {
+                let legacy_path = legacy_dirs
+                    .data_local_dir()
+                    .to_path_buf()
+                    .join("recent_projects.json");
+                if let Ok(file) = File::open(&legacy_path) {
+                    if let Ok(recent) = serde_json::from_reader::<_, Vec<PathBuf>>(file) {
+                        session.recent = recent.into_iter().filter(|path| path.exists()).collect();
+                    }
                 }
             }
         }
@@ -134,7 +209,7 @@ impl EarthdataCredentials {
             pending_message: None,
         };
 
-        if let Some(dirs) = ProjectDirs::from("com", "FreeFrog", "FreeFrog GEO") {
+        if let Some(dirs) = ProjectDirs::from(STORAGE_DOMAIN, STORAGE_ORG, STORAGE_APP_NAME) {
             let data_dir = dirs.data_local_dir().to_path_buf();
             let _ = fs::create_dir_all(&data_dir);
             let path = data_dir.join("earthdata_credentials.json");
@@ -148,6 +223,24 @@ impl EarthdataCredentials {
                 }
             } else {
                 creds.remember_me = true;
+            }
+        }
+
+        if creds.username.is_none() && creds.password.is_none() {
+            if let Some(legacy_dirs) =
+                ProjectDirs::from(STORAGE_DOMAIN, LEGACY_STORAGE_ORG, LEGACY_STORAGE_APP)
+            {
+                let legacy_path = legacy_dirs
+                    .data_local_dir()
+                    .to_path_buf()
+                    .join("earthdata_credentials.json");
+                if let Ok(file) = File::open(&legacy_path) {
+                    if let Ok(stored) = serde_json::from_reader::<_, StoredCredentials>(file) {
+                        creds.username = stored.username;
+                        creds.password = stored.password;
+                        creds.remember_me = true;
+                    }
+                }
             }
         }
 
@@ -202,10 +295,21 @@ struct StoredCredentials {
     password: Option<String>,
 }
 
+#[derive(Default)]
+struct LogoTexture {
+    handle: Option<TextureHandle>,
+    size: egui::Vec2,
+    alpha: f32,
+}
+
+type WelcomeLogoTexture = LogoTexture;
+type WorkspaceLogoTexture = LogoTexture;
+
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
 enum SceneNodeId {
     LicenceBoundary,
     Topography,
+    Drillholes,
     Collars,
     Surveys,
     Intervals,
@@ -228,6 +332,493 @@ impl SceneLayerState {
 struct SceneLayers {
     nodes: HashMap<SceneNodeId, SceneLayerState>,
     dirty: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DrillholeVisualStyle {
+    color: Color,
+    opacity: f32,
+    trace_radius: f32,
+    use_cylinder: bool,
+}
+
+impl Default for DrillholeVisualStyle {
+    fn default() -> Self {
+        Self {
+            color: Color::srgb(0.18, 0.7, 1.0),
+            opacity: 1.0,
+            trace_radius: 0.18,
+            use_cylinder: false,
+        }
+    }
+}
+
+#[derive(Resource)]
+struct DrillingWorkspace {
+    projects: Vec<DrillingProject>,
+    loaded_projects: HashSet<u64>,
+    project_styles: HashMap<u64, DrillholeVisualStyle>,
+    next_project_id: u64,
+    next_drillhole_id: u64,
+    next_rig_id: u64,
+    next_crew_id: u64,
+    version: u64,
+    dirty: bool,
+}
+
+impl Default for DrillingWorkspace {
+    fn default() -> Self {
+        Self {
+            projects: Vec::new(),
+            loaded_projects: HashSet::new(),
+            project_styles: HashMap::new(),
+            next_project_id: 1,
+            next_drillhole_id: 1,
+            next_rig_id: 1,
+            next_crew_id: 1,
+            version: 1,
+            dirty: false,
+        }
+    }
+}
+
+impl DrillingWorkspace {
+    fn create_project(&mut self, name: String, prefix: String) -> &mut DrillingProject {
+        let id = self.next_project_id;
+        self.next_project_id += 1;
+        self.projects
+            .push(DrillingProject::new(id, name, prefix.to_uppercase()));
+        self.project_styles
+            .insert(id, DrillholeVisualStyle::default());
+        self.mark_changed();
+        self.projects.last_mut().unwrap()
+    }
+
+    fn remove_project(&mut self, id: u64) -> Option<DrillingProject> {
+        self.loaded_projects.remove(&id);
+        self.project_styles.remove(&id);
+        let removed = if let Some(idx) = self.projects.iter().position(|p| p.id == id) {
+            Some(self.projects.remove(idx))
+        } else {
+            None
+        };
+        if removed.is_some() {
+            self.mark_changed();
+        }
+        removed
+    }
+
+    fn next_drillhole_id(&mut self) -> u64 {
+        let id = self.next_drillhole_id;
+        self.next_drillhole_id += 1;
+        id
+    }
+
+    fn next_rig_id(&mut self) -> u64 {
+        let id = self.next_rig_id;
+        self.next_rig_id += 1;
+        id
+    }
+
+    fn next_crew_id(&mut self) -> u64 {
+        let id = self.next_crew_id;
+        self.next_crew_id += 1;
+        id
+    }
+
+    fn mark_changed(&mut self) {
+        self.dirty = true;
+        self.version = self.version.wrapping_add(1);
+    }
+
+    fn project_style(&self, id: u64) -> DrillholeVisualStyle {
+        self.project_styles.get(&id).cloned().unwrap_or_default()
+    }
+
+    fn project_style_mut(&mut self, id: u64) -> &mut DrillholeVisualStyle {
+        self.project_styles
+            .entry(id)
+            .or_insert_with(DrillholeVisualStyle::default)
+    }
+
+    fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    fn reset(&mut self) {
+        let next_version = self.version.wrapping_add(1);
+        *self = Self::default();
+        self.version = next_version;
+        self.dirty = false;
+    }
+
+    fn save_if_dirty(&mut self, project_root: &Path) -> io::Result<bool> {
+        if !self.dirty {
+            return Ok(false);
+        }
+        self.save_to_disk(project_root)?;
+        self.dirty = false;
+        Ok(true)
+    }
+
+    fn save_to_disk(&self, project_root: &Path) -> io::Result<()> {
+        let path = project_root.join(DRILLING_DATA_FILE);
+        let persisted = PersistedDrillingWorkspace::from(self);
+        let file = File::create(path)?;
+        serde_json::to_writer_pretty(file, &persisted)
+            .map_err(|err| io::Error::new(ErrorKind::Other, err))
+    }
+
+    fn load_from_disk(&mut self, project_root: &Path) -> io::Result<bool> {
+        let path = project_root.join(DRILLING_DATA_FILE);
+        if !path.exists() {
+            self.reset();
+            return Ok(false);
+        }
+
+        let file = File::open(path)?;
+        let persisted: PersistedDrillingWorkspace = serde_json::from_reader(file)
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+
+        self.projects = persisted.projects;
+        self.loaded_projects = persisted.loaded_projects.into_iter().collect();
+        self.project_styles = persisted
+            .project_styles
+            .into_iter()
+            .map(|(id, style)| (id, style.into()))
+            .collect();
+        self.loaded_projects
+            .retain(|id| self.projects.iter().any(|project| project.id == *id));
+        self.next_project_id = persisted.next_project_id;
+        self.next_drillhole_id = persisted.next_drillhole_id;
+        self.next_rig_id = persisted.next_rig_id;
+        self.next_crew_id = persisted.next_crew_id;
+        self.version = self.version.wrapping_add(1);
+        self.dirty = false;
+
+        for project in &self.projects {
+            self.project_styles
+                .entry(project.id)
+                .or_insert_with(DrillholeVisualStyle::default);
+        }
+
+        Ok(true)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedDrillingWorkspace {
+    projects: Vec<DrillingProject>,
+    loaded_projects: Vec<u64>,
+    project_styles: HashMap<u64, PersistedDrillholeStyle>,
+    next_project_id: u64,
+    next_drillhole_id: u64,
+    next_rig_id: u64,
+    next_crew_id: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedDrillholeStyle {
+    color: [f32; 3],
+    opacity: f32,
+    trace_radius: f32,
+    use_cylinder: bool,
+}
+
+impl From<&DrillingWorkspace> for PersistedDrillingWorkspace {
+    fn from(workspace: &DrillingWorkspace) -> Self {
+        Self {
+            projects: workspace.projects.clone(),
+            loaded_projects: workspace.loaded_projects.iter().copied().collect(),
+            project_styles: workspace
+                .project_styles
+                .iter()
+                .map(|(id, style)| (*id, PersistedDrillholeStyle::from(style)))
+                .collect(),
+            next_project_id: workspace.next_project_id,
+            next_drillhole_id: workspace.next_drillhole_id,
+            next_rig_id: workspace.next_rig_id,
+            next_crew_id: workspace.next_crew_id,
+        }
+    }
+}
+
+impl From<&DrillholeVisualStyle> for PersistedDrillholeStyle {
+    fn from(style: &DrillholeVisualStyle) -> Self {
+        let srgba = style.color.to_srgba();
+        Self {
+            color: [srgba.red, srgba.green, srgba.blue],
+            opacity: style.opacity,
+            trace_radius: style.trace_radius,
+            use_cylinder: style.use_cylinder,
+        }
+    }
+}
+
+impl From<PersistedDrillholeStyle> for DrillholeVisualStyle {
+    fn from(data: PersistedDrillholeStyle) -> Self {
+        let [r, g, b] = data.color;
+        Self {
+            color: Color::srgb(r, g, b),
+            opacity: data.opacity.clamp(0.05, 1.0),
+            trace_radius: data.trace_radius.clamp(0.02, 2.5),
+            use_cylinder: data.use_cylinder,
+        }
+    }
+}
+
+#[derive(Resource)]
+struct DrillholeUiState {
+    new_project_name: String,
+    new_project_prefix: String,
+    selected_project: Option<u64>,
+    editor_project: Option<u64>,
+    rig_settings_open: bool,
+    drillhole_form: DrillholeFormState,
+    rig_form: RigFormState,
+    awaiting_pick: bool,
+    style_editor: Option<DrillholeStyleEditor>,
+}
+
+struct DrillholeFormState {
+    name: String,
+    easting: f32,
+    northing: f32,
+    elevation: f32,
+    azimuth: f32,
+    dip: f32,
+    planned_depth: f32,
+    status_index: usize,
+    rig_selection: Option<u64>,
+    crew_selection: Option<u64>,
+    use_cursor_height: bool,
+    edit_id: Option<u64>,
+}
+
+impl DrillholeFormState {
+    fn reset(&mut self) {
+        self.name.clear();
+        self.easting = 0.0;
+        self.northing = 0.0;
+        self.elevation = 0.0;
+        self.azimuth = 0.0;
+        self.dip = -90.0;
+        self.planned_depth = 120.0;
+        self.status_index = 0;
+        self.rig_selection = None;
+        self.crew_selection = None;
+        self.use_cursor_height = true;
+        self.edit_id = None;
+    }
+
+    fn populate_from(&mut self, drillhole: &Drillhole) {
+        self.name = drillhole.name.clone();
+        self.easting = drillhole.collar.easting;
+        self.northing = drillhole.collar.northing;
+        self.elevation = drillhole.collar.elevation;
+        self.azimuth = drillhole.azimuth_deg;
+        self.dip = drillhole.dip_deg;
+        self.planned_depth = drillhole.planned_depth;
+        self.status_index = DrillholeStatus::ALL
+            .iter()
+            .position(|status| status == &drillhole.status)
+            .unwrap_or(0);
+        self.rig_selection = drillhole.rig_id;
+        self.crew_selection = drillhole.crew_ids.first().copied();
+        self.use_cursor_height = false;
+        self.edit_id = Some(drillhole.id);
+    }
+}
+
+struct RigFormState {
+    rig_id: String,
+    company: String,
+    shift_length_index: usize,
+    day: bool,
+    swing: bool,
+    night: bool,
+    crews: Vec<CrewEntry>,
+    new_crew_name: String,
+    new_crew_slot_index: usize,
+}
+
+impl RigFormState {
+    fn reset(&mut self) {
+        self.rig_id.clear();
+        self.company.clear();
+        self.shift_length_index = 0;
+        self.day = true;
+        self.swing = false;
+        self.night = false;
+        self.crews.clear();
+        self.new_crew_name.clear();
+        self.new_crew_slot_index = 0;
+    }
+}
+
+fn shift_slot_label(slot: ShiftSlot, length: ShiftLength) -> &'static str {
+    match (length, slot) {
+        (ShiftLength::Hours8, ShiftSlot::Day) => "Day (08:00 – 16:00)",
+        (ShiftLength::Hours8, ShiftSlot::Swing) => "Swing (16:00 – 00:00)",
+        (ShiftLength::Hours8, ShiftSlot::Night) => "Night (00:00 – 08:00)",
+        (ShiftLength::Hours12, ShiftSlot::Day) => "Day (06:00 – 18:00)",
+        (ShiftLength::Hours12, ShiftSlot::Swing) => "Swing (unused)",
+        (ShiftLength::Hours12, ShiftSlot::Night) => "Night (18:00 – 06:00)",
+    }
+}
+
+fn normalize_rig_shift_flags(form: &mut RigFormState, length: ShiftLength) -> bool {
+    let mut changed = false;
+    if matches!(length, ShiftLength::Hours12) && form.swing {
+        form.swing = false;
+        changed = true;
+    }
+    if !form.day && !form.swing && !form.night {
+        form.day = true;
+        changed = true;
+    }
+    changed
+}
+
+fn render_shift_plan_controls(
+    ui: &mut egui::Ui,
+    form: &mut RigFormState,
+    length: ShiftLength,
+) -> bool {
+    let mut local_changed = false;
+    ui.vertical(|ui| match length {
+        ShiftLength::Hours8 => {
+            if ui
+                .checkbox(&mut form.day, shift_slot_label(ShiftSlot::Day, length))
+                .changed()
+            {
+                local_changed = true;
+            }
+            if ui
+                .checkbox(&mut form.swing, shift_slot_label(ShiftSlot::Swing, length))
+                .changed()
+            {
+                local_changed = true;
+            }
+            if ui
+                .checkbox(&mut form.night, shift_slot_label(ShiftSlot::Night, length))
+                .changed()
+            {
+                local_changed = true;
+            }
+        }
+        ShiftLength::Hours12 => {
+            if ui
+                .checkbox(&mut form.day, shift_slot_label(ShiftSlot::Day, length))
+                .changed()
+            {
+                local_changed = true;
+            }
+            form.swing = false;
+            if ui
+                .checkbox(&mut form.night, shift_slot_label(ShiftSlot::Night, length))
+                .changed()
+            {
+                local_changed = true;
+            }
+        }
+    });
+
+    if normalize_rig_shift_flags(form, length) {
+        local_changed = true;
+    }
+
+    local_changed
+}
+
+fn build_shift_plan_from_form(form: &RigFormState, length: ShiftLength) -> ShiftPlan {
+    let mut plan = ShiftPlan {
+        day: form.day,
+        swing: matches!(length, ShiftLength::Hours8) && form.swing,
+        night: form.night,
+    };
+    if !plan.day && !plan.swing && !plan.night {
+        plan.day = true;
+    }
+    plan
+}
+
+fn shift_plan_summary(plan: &ShiftPlan, length: ShiftLength) -> String {
+    let mut parts = Vec::new();
+    if plan.day {
+        parts.push(shift_slot_label(ShiftSlot::Day, length));
+    }
+    if matches!(length, ShiftLength::Hours8) && plan.swing {
+        parts.push(shift_slot_label(ShiftSlot::Swing, length));
+    }
+    if plan.night {
+        parts.push(shift_slot_label(ShiftSlot::Night, length));
+    }
+
+    if parts.is_empty() {
+        "None".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+#[derive(Clone)]
+struct CrewEntry {
+    name: String,
+    slot: ShiftSlot,
+}
+
+impl Default for DrillholeFormState {
+    fn default() -> Self {
+        let mut form = Self {
+            name: String::new(),
+            easting: 0.0,
+            northing: 0.0,
+            elevation: 0.0,
+            azimuth: 0.0,
+            dip: -90.0,
+            planned_depth: 120.0,
+            status_index: 0,
+            rig_selection: None,
+            crew_selection: None,
+            use_cursor_height: true,
+            edit_id: None,
+        };
+        form.reset();
+        form
+    }
+}
+
+impl Default for RigFormState {
+    fn default() -> Self {
+        Self {
+            rig_id: String::new(),
+            company: String::new(),
+            shift_length_index: 0,
+            day: true,
+            swing: false,
+            night: false,
+            crews: Vec::new(),
+            new_crew_name: String::new(),
+            new_crew_slot_index: 0,
+        }
+    }
+}
+
+impl Default for DrillholeUiState {
+    fn default() -> Self {
+        Self {
+            new_project_name: String::new(),
+            new_project_prefix: "DP".into(),
+            selected_project: None,
+            editor_project: None,
+            rig_settings_open: false,
+            drillhole_form: DrillholeFormState::default(),
+            rig_form: RigFormState::default(),
+            awaiting_pick: false,
+            style_editor: None,
+        }
+    }
 }
 
 impl SceneLayers {
@@ -259,6 +850,10 @@ impl Default for SceneLayers {
         );
         nodes.insert(
             SceneNodeId::Topography,
+            SceneLayerState::new(true, Color::srgba(1.0, 1.0, 1.0, 1.0)),
+        );
+        nodes.insert(
+            SceneNodeId::Drillholes,
             SceneLayerState::new(true, Color::WHITE),
         );
         nodes.insert(
@@ -356,6 +951,7 @@ struct CreateProjectRequest {
 enum ZoomTarget {
     LicenceBoundary,
     Topography,
+    Drillhole(u64),
 }
 
 #[derive(Event)]
@@ -384,15 +980,37 @@ struct SaveCheckpointRequest {
     label: Option<String>,
 }
 
-impl Plugin for FreeFrogUiPlugin {
+#[derive(Resource, Default)]
+struct DrillholePreview {
+    data: Option<PendingPreview>,
+}
+
+struct PendingPreview {
+    project_id: u64,
+    editing_id: Option<u64>,
+    drillhole: DraftDrillhole,
+}
+
+#[derive(Clone)]
+struct DraftDrillhole {
+    collar: CollarLocation,
+    azimuth: f32,
+    dip: f32,
+    planned_depth: f32,
+}
+
+impl Plugin for GeoseekUiPlugin {
     fn build(&self, app: &mut App) {
         app.insert_state(UiState::Splash)
             .insert_resource(ProjectSession::load())
             .insert_resource(NewProjectWizard::default())
             .insert_resource(SplashTimer(Timer::from_seconds(2.0, TimerMode::Once)))
             .insert_resource(EarthdataCredentials::load())
+            .insert_resource(DrillingWorkspace::default())
+            .insert_resource(DrillholeUiState::default())
             .insert_resource(SceneLayers::default())
             .insert_resource(WorkspacePanels::default())
+            .insert_resource(DrillholePreview::default())
             .add_event::<OpenProjectRequest>()
             .add_event::<CreateProjectRequest>()
             .add_event::<ZoomToNodeRequest>()
@@ -424,13 +1042,15 @@ impl Plugin for FreeFrogUiPlugin {
                     handle_generate_topography,
                     handle_save_checkpoint,
                     sync_workspace_scene,
+                    update_drillhole_scene,
                     handle_zoom_to_node,
                     apply_scene_layers,
-                    workspace_ui,
                     draw_license_outline,
+                    animate_highlight_pulse,
                 )
                     .run_if(in_state(UiState::Workspace)),
             )
+            .add_systems(Update, workspace_ui.run_if(in_state(UiState::Workspace)))
             .add_systems(OnExit(UiState::Workspace), cleanup_workspace_scene)
             .add_systems(Update, collect_progress_logs);
     }
@@ -450,10 +1070,16 @@ fn tick_splash(
     }
 }
 
-fn splash_ui(mut contexts: EguiContexts, mut creds: ResMut<EarthdataCredentials>) {
+fn splash_ui(
+    mut contexts: EguiContexts,
+    mut creds: ResMut<EarthdataCredentials>,
+    mut logo_cache: Local<WelcomeLogoTexture>,
+) {
     let Some(ctx) = contexts.try_ctx_mut() else {
         return;
     };
+
+    let (logo_id, logo_size) = load_logo_texture(ctx, &mut *logo_cache, 1.0, "geoseek_logo_splash");
 
     show_earthdata_settings(ctx, &mut creds);
 
@@ -466,7 +1092,10 @@ fn splash_ui(mut contexts: EguiContexts, mut creds: ResMut<EarthdataCredentials>
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(64.0);
-                let title = egui::RichText::new("FreeFrog GEO")
+                let scale = 160.0 / logo_size.y.max(1.0);
+                ui.add(egui::Image::new((logo_id, logo_size * scale)));
+                ui.add_space(32.0);
+                let title = egui::RichText::new(PRODUCT_NAME)
                     .size(42.0)
                     .color(egui::Color32::from_rgb(184, 223, 255));
                 ui.label(title);
@@ -503,10 +1132,14 @@ fn welcome_ui(
     session: Res<ProjectSession>,
     mut open_events: EventWriter<OpenProjectRequest>,
     mut creds: ResMut<EarthdataCredentials>,
+    mut logo_cache: Local<WelcomeLogoTexture>,
 ) {
     let Some(ctx) = contexts.try_ctx_mut() else {
         return;
     };
+
+    let (logo_id, logo_size) =
+        load_logo_texture(ctx, &mut *logo_cache, 1.0, "geoseek_logo_welcome");
 
     show_earthdata_settings(ctx, &mut creds);
 
@@ -522,7 +1155,10 @@ fn welcome_ui(
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width().min(640.0));
                         ui.vertical_centered(|ui| {
-                            ui.heading("Welcome to FreeFrog GEO");
+                            let scale = 140.0 / logo_size.y.max(1.0);
+                            ui.add(egui::Image::new((logo_id, logo_size * scale)));
+                            ui.add_space(18.0);
+                            ui.heading(format!("Welcome to {PRODUCT_NAME}"));
                             ui.label(
                                 egui::RichText::new(
                                     "Manage licence areas, drillhole datasets and visualise geology in 3D.",
@@ -588,6 +1224,7 @@ fn welcome_ui(
                             );
                             ui.add_space(4.0);
                             egui::ScrollArea::vertical()
+                                .id_source("welcome_console_scroll")
                                 .max_height(200.0)
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
@@ -631,6 +1268,7 @@ fn render_recent_projects(
     }
 
     egui::ScrollArea::vertical()
+        .id_source("welcome_recent_scroll")
         .max_height(220.0)
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -795,6 +1433,9 @@ fn handle_open_project(
     mut events: EventReader<OpenProjectRequest>,
     mut session: ResMut<ProjectSession>,
     mut next_state: ResMut<NextState<UiState>>,
+    mut drilling: ResMut<DrillingWorkspace>,
+    mut scene_layers: ResMut<SceneLayers>,
+    mut drill_ui: ResMut<DrillholeUiState>,
 ) {
     for event in events.read() {
         match load_project(&event.path) {
@@ -808,6 +1449,26 @@ fn handle_open_project(
                 session.add_recent(&project.root);
                 session.current = Some(project);
                 session.generating_topography = false;
+                *drill_ui = DrillholeUiState::default();
+
+                let project_root = session.current.as_ref().unwrap().root.clone();
+                match drilling.load_from_disk(&project_root) {
+                    Ok(_) => {
+                        let visible = !drilling.loaded_projects.is_empty();
+                        scene_layers.state_mut(SceneNodeId::Drillholes).visible = visible;
+                        scene_layers.dirty = true;
+                    }
+                    Err(err) => {
+                        drilling.reset();
+                        scene_layers.state_mut(SceneNodeId::Drillholes).visible = false;
+                        scene_layers.dirty = true;
+                        session.status = Some(format!(
+                            "Project loaded, but drilling data could not be read: {err}"
+                        ));
+                        session.push_log(format!("Failed to load drilling data: {err}"));
+                    }
+                }
+                sync_drilling_to_project(&mut session, &drilling);
                 next_state.set(UiState::Workspace);
             }
             Err(err) => {
@@ -827,6 +1488,9 @@ fn handle_create_project(
     mut events: EventReader<CreateProjectRequest>,
     mut session: ResMut<ProjectSession>,
     mut next_state: ResMut<NextState<UiState>>,
+    mut drilling: ResMut<DrillingWorkspace>,
+    mut scene_layers: ResMut<SceneLayers>,
+    mut drill_ui: ResMut<DrillholeUiState>,
 ) {
     for event in events.read() {
         match create_project(&event.root, event.name.clone(), &event.license_path) {
@@ -840,6 +1504,11 @@ fn handle_create_project(
                 session.add_recent(&project.root);
                 session.current = Some(project);
                 session.generating_topography = false;
+                drilling.reset();
+                *drill_ui = DrillholeUiState::default();
+                scene_layers.state_mut(SceneNodeId::Drillholes).visible = false;
+                scene_layers.dirty = true;
+                sync_drilling_to_project(&mut session, &drilling);
                 next_state.set(UiState::Workspace);
             }
             Err(err) => {
@@ -867,6 +1536,8 @@ fn collect_progress_logs(mut session: ResMut<ProjectSession>) {
 
 fn handle_zoom_to_node(
     session: Res<ProjectSession>,
+    scene_state: Res<WorkspaceSceneState>,
+    mut orbit_target: ResMut<OrbitCameraTarget>,
     mut events: EventReader<ZoomToNodeRequest>,
     mut controller_query: Query<(&mut Transform, &mut CameraController)>,
 ) {
@@ -884,6 +1555,12 @@ fn handle_zoom_to_node(
                         &mut controller,
                         &project.metadata.license.bounds,
                     );
+                }
+                ZoomTarget::Drillhole(id) => {
+                    if let Some(position) = scene_state.drillhole_positions.get(&id) {
+                        focus_camera_on_point(&mut transform, &mut controller, *position);
+                        orbit_target.point = Some(*position);
+                    }
                 }
             }
         }
@@ -912,7 +1589,24 @@ fn apply_scene_layers(
 
     if let Some(handle) = scene_state.materials.get(&SceneNodeId::Topography) {
         if let Some(material) = materials.get_mut(handle) {
-            material.base_color = scene_layers.color(SceneNodeId::Topography);
+            let color = scene_layers.color(SceneNodeId::Topography);
+            material.base_color = color;
+            let alpha = color.to_srgba().alpha;
+            material.alpha_mode = if alpha < 0.999 {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            };
+        }
+    }
+
+    if let Some(entity) = scene_state.entities.get(&SceneNodeId::Drillholes) {
+        if let Ok(mut visibility) = visibility_query.get_mut(*entity) {
+            *visibility = if scene_layers.visible(SceneNodeId::Drillholes) {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
         }
     }
 
@@ -1073,17 +1767,23 @@ fn workspace_ui(
     mut contexts: EguiContexts,
     mut session: ResMut<ProjectSession>,
     mut next_state: ResMut<NextState<UiState>>,
-    mut open_events: EventWriter<OpenProjectRequest>,
+    mut events: ParamSet<(
+        EventWriter<OpenProjectRequest>,
+        EventWriter<ZoomToNodeRequest>,
+        EventWriter<DeleteSceneNodeRequest>,
+        EventWriter<GenerateTopographyRequest>,
+        EventWriter<SaveCheckpointRequest>,
+    )>,
     mut scene_layers: ResMut<SceneLayers>,
-    mut zoom_events: EventWriter<ZoomToNodeRequest>,
-    mut delete_events: EventWriter<DeleteSceneNodeRequest>,
     mut earthdata: ResMut<EarthdataCredentials>,
     mut panels: ResMut<WorkspacePanels>,
-    mut topo_events: EventWriter<GenerateTopographyRequest>,
     mut sun_settings: ResMut<SunLightSettings>,
     mut mouse_settings: ResMut<MouseControlSettings>,
-    mut save_events: EventWriter<SaveCheckpointRequest>,
     mut orbit_target: ResMut<OrbitCameraTarget>,
+    mut drilling: ResMut<DrillingWorkspace>,
+    mut drill_ui: ResMut<DrillholeUiState>,
+    mut preview: ResMut<DrillholePreview>,
+    mut workspace_logo: Local<WorkspaceLogoTexture>,
     camera_query: Query<(&GlobalTransform, &Camera, &CameraController), With<MainCamera>>,
     window_query: Query<&Window, With<PrimaryWindow>>,
 ) {
@@ -1098,6 +1798,9 @@ fn workspace_ui(
         return;
     };
 
+    let (logo_texture_id, logo_size) =
+        load_logo_texture(ctx, &mut *workspace_logo, 0.82, "geoseek_logo_workspace");
+
     show_earthdata_settings(ctx, &mut earthdata);
 
     egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
@@ -1109,7 +1812,7 @@ fn workspace_ui(
                 }
                 if ui.button("Open Project…").clicked() {
                     if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                        open_events.send(OpenProjectRequest { path });
+                        events.p0().send(OpenProjectRequest { path });
                     }
                     ui.close_menu();
                 }
@@ -1122,7 +1825,7 @@ fn workspace_ui(
                         } else {
                             session.status = Some("Saving checkpoint…".into());
                             session.push_log("Save menu: Saving project checkpoint…");
-                            save_events.send(SaveCheckpointRequest {
+                            events.p4().send(SaveCheckpointRequest {
                                 project_root,
                                 label: None,
                             });
@@ -1167,15 +1870,28 @@ fn workspace_ui(
         .show(ctx, |ui| {
             ui.heading("Scene Objects");
             ui.separator();
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                render_scene_tree(
-                    ui,
-                    &project,
-                    &mut scene_layers,
-                    &mut zoom_events,
-                    &mut delete_events,
-                );
-            });
+            egui::ScrollArea::vertical()
+                .id_source("workspace_scene_tree")
+                .show(ui, |ui| {
+                    let (zoom_requests, delete_topography) = render_scene_tree(
+                        ui,
+                        &project,
+                        &mut scene_layers,
+                        &mut drilling,
+                        &mut drill_ui,
+                    );
+                    {
+                        let mut zoom_events = events.p1();
+                        for target in zoom_requests {
+                            zoom_events.send(ZoomToNodeRequest { target });
+                        }
+                    }
+                    if delete_topography {
+                        events.p2().send(DeleteSceneNodeRequest {
+                            target: DeleteTarget::Topography,
+                        });
+                    }
+                });
         });
 
     egui::SidePanel::right("project_dir")
@@ -1199,13 +1915,13 @@ fn workspace_ui(
             match panels.right_tab {
                 WorkspaceRightTab::Summary => {
                     ui.heading("Project Summary");
-                    ui.separator();
+            ui.separator();
 
-                    ui.label(format!("Licence file: {}", project.metadata.license.path));
-                    ui.label(format!(
-                        "Outline vertices: {}",
-                        project.metadata.license.outline.len()
-                    ));
+            ui.label(format!("Licence file: {}", project.metadata.license.path));
+            ui.label(format!(
+                "Outline vertices: {}",
+                project.metadata.license.outline.len()
+            ));
 
                     let bounds = &project.metadata.license.bounds;
                     ui.label(format!(
@@ -1217,7 +1933,7 @@ fn workspace_ui(
                         (bounds.max[1] - bounds.min[1]).abs()
                     ));
 
-                    ui.add_space(12.0);
+            ui.add_space(12.0);
                     match &project.data.topography {
                         Some(topography) => {
                             ui.label(
@@ -1264,7 +1980,7 @@ fn workspace_ui(
                                     .min_size(egui::vec2(ui.available_width(), 40.0)),
                             );
                             if button.clicked() {
-                                topo_events.send(GenerateTopographyRequest {
+                                events.p3().send(GenerateTopographyRequest {
                                     project_root: project.root.clone(),
                                 });
                                 session.status =
@@ -1282,7 +1998,7 @@ fn workspace_ui(
                                 ui.label("Topography generation downloads SRTM DEM tiles from NASA Earthdata, clips them to the licence boundary and builds a 10 m mesh.");
                             }
 
-                            ui.add_space(8.0);
+                ui.add_space(8.0);
                             if ui.button("Open Earthdata login in browser").clicked() {
                                 match webbrowser::open("https://urs.earthdata.nasa.gov/home") {
                                     Ok(_) => {
@@ -1296,6 +2012,23 @@ fn workspace_ui(
                                     }
                                 }
                             }
+
+                    ui.add_space(12.0);
+                    let state = scene_layers.state_mut(SceneNodeId::Topography);
+                    let mut color = state.color.to_srgba();
+                    let mut opacity = color.alpha;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut opacity, 0.05..=1.0)
+                                .text("Opacity")
+                                .clamp_to_range(true),
+                        )
+                        .changed()
+                    {
+                        color.alpha = opacity;
+                        state.color = Color::srgba(color.red, color.green, color.blue, color.alpha);
+                        scene_layers.dirty = true;
+                    }
 
                             ui.add_space(12.0);
                             if let Some(topography) = &project.data.topography {
@@ -1373,20 +2106,35 @@ fn workspace_ui(
                                 .add(
                                     egui::Slider::new(
                                         &mut mouse_settings.orbit_sensitivity,
-                                        0.01..=0.1,
+                                    0.005..=0.08,
                                     )
                                     .text("Orbit sensitivity"),
                                 )
                                 .changed();
+                        mouse_changed |= ui
+                            .add(
+                                egui::Slider::new(
+                                    &mut mouse_settings.pan_sensitivity,
+                                    0.2..=1.5,
+                                )
+                                .text("Pan sensitivity"),
+                            )
+                            .changed();
                             mouse_changed |= ui
                                 .add(
                                     egui::Slider::new(
                                         &mut mouse_settings.zoom_sensitivity,
-                                        0.1..=4.0,
+                                    0.05..=2.0,
                                     )
                                     .text("Zoom sensitivity"),
                                 )
                                 .changed();
+                        mouse_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut mouse_settings.smoothing, 4.0..=24.0)
+                                    .text("Motion smoothing"),
+                            )
+                            .changed();
                             if ui.button("Reset mouse controls").clicked() {
                                 *mouse_settings = MouseControlSettings::default();
                                 mouse_changed = true;
@@ -1394,6 +2142,19 @@ fn workspace_ui(
                             if mouse_changed {
                                 session.status = Some("Updated mouse controls.".into());
                             }
+                        });
+
+                    ui.add_space(16.0);
+                    egui::CollapsingHeader::new("Drillhole Manager")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            drillhole_manager_ui(
+                                ui,
+                                &mut drilling,
+                                &mut drill_ui,
+                                &mut scene_layers,
+                                &mut session,
+                            );
                         });
                 }
             }
@@ -1406,7 +2167,7 @@ fn workspace_ui(
             let mut clear_status = false;
 
             ui.horizontal(|ui| {
-                ui.heading("Workspace Console");
+                ui.heading(format!("{PRODUCT_SHORT} Workspace Console"));
                 ui.separator();
                 ui.label(format!("Project root: {}", project.root.display()));
             });
@@ -1471,6 +2232,7 @@ fn workspace_ui(
             );
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
+                .id_source("workspace_console_scroll")
                 .max_height(220.0)
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
@@ -1505,7 +2267,7 @@ fn workspace_ui(
             }
         }
 
-        if let Some((display, world_point)) = gather_cursor_info(
+        if let Some(display) = gather_cursor_info(
             ctx,
             viewport_rect,
             window,
@@ -1517,14 +2279,64 @@ fn workspace_ui(
                 .as_ref()
                 .filter(|_| scene_layers.visible(SceneNodeId::Topography)),
         ) {
-            orbit_target.point = Some(world_point);
+            orbit_target.point = Some(display.world_point);
             cursor_display = Some(display);
         }
     }
 
     if let Some(display) = cursor_display {
-        draw_cursor_label(ctx, viewport_rect, &display);
+        if draw_cursor_label(ctx, viewport_rect, &display) {
+            session.status = Some("Coordinates copied to clipboard.".into());
+        }
         draw_cursor_crosshair(ctx, &display);
+
+        if drill_ui.awaiting_pick {
+            let picked =
+                ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
+            if picked {
+                drill_ui.awaiting_pick = false;
+                drill_ui.drillhole_form.easting = display.world_point.x;
+                drill_ui.drillhole_form.northing = display.world_point.z;
+                drill_ui.drillhole_form.elevation = display.world_point.y;
+
+                if let Some(project_id) = drill_ui.editor_project {
+                    preview.data = Some(PendingPreview {
+                        project_id,
+                        editing_id: drill_ui.drillhole_form.edit_id,
+                        drillhole: DraftDrillhole {
+                            collar: CollarLocation {
+                                easting: drill_ui.drillhole_form.easting,
+                                northing: drill_ui.drillhole_form.northing,
+                                elevation: drill_ui.drillhole_form.elevation,
+                            },
+                            azimuth: drill_ui.drillhole_form.azimuth,
+                            dip: drill_ui.drillhole_form.dip,
+                            planned_depth: drill_ui.drillhole_form.planned_depth.max(0.0),
+                        },
+                    });
+                }
+                session.status = Some("Collar coordinates captured from terrain.".into());
+            }
+        }
+
+        let right_click_copy = ctx.input(|input| {
+            if input.pointer.button_clicked(egui::PointerButton::Secondary) {
+                if let Some(pos) = input.pointer.interact_pos() {
+                    return viewport_rect.contains(pos);
+                }
+            }
+            false
+        });
+        if right_click_copy {
+            ctx.output_mut(|o| o.copied_text = display.label.clone());
+            session.status = Some("Coordinates copied to clipboard.".into());
+        }
+    } else if drill_ui.awaiting_pick {
+        let picked = ctx.input(|input| input.pointer.button_clicked(egui::PointerButton::Primary));
+        if picked {
+            session.status =
+                Some("Cursor must hover a scene object to capture coordinates.".into());
+        }
     }
 
     egui::Area::new(egui::Id::new("workspace_overlay"))
@@ -1541,6 +2353,30 @@ fn workspace_ui(
                     ui.label("D/W/E/N/S: preset camera orientations");
                 });
         });
+
+    egui::Area::new(egui::Id::new("geoseek_watermark"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-20.0, -20.0))
+        .movable(false)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let target_height = 80.0;
+            let scale = target_height / logo_size.y.max(1.0);
+            ui.add(egui::Image::new((logo_texture_id, logo_size * scale)));
+        });
+
+    drillhole_editor_window(
+        ctx,
+        &mut drilling,
+        &mut drill_ui,
+        &mut session,
+        &mut scene_layers,
+        &mut preview,
+        project.data.topography.as_ref(),
+    );
+
+    drillhole_style_window(ctx, &mut drilling, &mut scene_layers, &mut drill_ui);
+    sync_drilling_to_project(&mut session, &drilling);
+    autosave_drilling_workspace(&mut session, &mut drilling);
 }
 
 #[derive(Component)]
@@ -1551,6 +2387,44 @@ struct WorkspaceSceneState {
     project_root: Option<PathBuf>,
     entities: HashMap<SceneNodeId, Entity>,
     materials: HashMap<SceneNodeId, Handle<StandardMaterial>>,
+    drilling_projects: HashMap<u64, DrillProjectRender>,
+    drilling_version: u64,
+    loaded_drill_projects: HashSet<u64>,
+    drillhole_positions: HashMap<u64, Vec3>,
+    preview: Option<DrillholePreviewRender>,
+}
+
+struct DrillProjectRender {
+    root: Entity,
+    drillholes: HashMap<u64, DrillholeRenderInstance>,
+}
+
+struct DrillholeRenderInstance {
+    point: Entity,
+    trace: Entity,
+}
+
+struct DrillholePreviewRender {
+    point: Entity,
+    trace: Entity,
+    hidden_drillhole: Option<u64>,
+    project_id: u64,
+}
+
+#[derive(Component)]
+struct DrillholePreviewMarker;
+
+struct DrillholeStyleEditor {
+    project_id: u64,
+    open: bool,
+}
+
+#[derive(Component)]
+struct HighlightPulse {
+    base_color: Color,
+    speed: f32,
+    phase: f32,
+    material: Handle<StandardMaterial>,
 }
 
 #[derive(Resource, Clone)]
@@ -1705,6 +2579,20 @@ fn align_camera_to_bounds(
     transform.look_at(controller.focus, Vec3::Y);
 }
 
+fn focus_camera_on_point(
+    transform: &mut Transform,
+    controller: &mut CameraController,
+    point: Vec3,
+) {
+    controller.focus = point;
+    controller.target_focus = point;
+    controller.distance = controller.distance.max(20.0).min(controller.max_distance);
+    let rotation = Quat::from_euler(EulerRot::YXZ, controller.yaw, controller.pitch, 0.0);
+    let offset = rotation * Vec3::new(0.0, 0.0, controller.distance);
+    transform.translation = controller.focus + offset;
+    transform.look_at(controller.focus, Vec3::Y);
+}
+
 fn draw_license_outline(
     outline: Option<Res<LicenseOutline>>,
     scene_layers: Res<SceneLayers>,
@@ -1744,20 +2632,19 @@ fn render_scene_tree(
     ui: &mut egui::Ui,
     project: &Project,
     scene_layers: &mut SceneLayers,
-    zoom_events: &mut EventWriter<ZoomToNodeRequest>,
-    delete_events: &mut EventWriter<DeleteSceneNodeRequest>,
-) {
+    drilling: &mut DrillingWorkspace,
+    drill_ui: &mut DrillholeUiState,
+) -> (Vec<ZoomTarget>, bool) {
+    let mut zoom_requests = Vec::new();
+    let mut delete_topography = false;
+
     {
         let state = scene_layers.state_mut(SceneNodeId::LicenceBoundary);
         let (changed, _) = scene_item_ui(
             ui,
             "Licence Boundary",
             state,
-            || {
-                zoom_events.send(ZoomToNodeRequest {
-                    target: ZoomTarget::LicenceBoundary,
-                });
-            },
+            || zoom_requests.push(ZoomTarget::LicenceBoundary),
             false,
         );
         if changed {
@@ -1772,11 +2659,7 @@ fn render_scene_tree(
                 ui,
                 "Topography",
                 state,
-                || {
-                    zoom_events.send(ZoomToNodeRequest {
-                        target: ZoomTarget::Topography,
-                    });
-                },
+                || zoom_requests.push(ZoomTarget::Topography),
                 true,
             );
             if changed {
@@ -1785,12 +2668,138 @@ fn render_scene_tree(
             deleted
         };
         if deleted {
-            delete_events.send(DeleteSceneNodeRequest {
-                target: DeleteTarget::Topography,
-            });
+            delete_topography = true;
         }
     } else {
         ui.add_enabled(false, egui::Label::new("Topography (not generated)"));
+    }
+
+    ui.separator();
+    ui.heading("Drillholes");
+    let (drill_layer_visible, layer_changed) = {
+        let state = scene_layers.state_mut(SceneNodeId::Drillholes);
+        let (changed, _) = scene_item_ui(ui, "Drillholes", state, || {}, false);
+        (state.visible, changed)
+    };
+    if layer_changed {
+        scene_layers.dirty = true;
+    }
+    if drill_layer_visible {
+        if drilling.projects.is_empty() {
+            ui.label("No drilling projects. Use the Drillhole Manager to add one.");
+        } else {
+            ui.indent("drillhole_tree", |ui| {
+                let mut remove_project = None;
+                for idx in 0..drilling.projects.len() {
+                    let (project_id, project_name, drillhole_count, rig_count) = {
+                        let project = &drilling.projects[idx];
+                        (
+                            project.id,
+                            project.name.clone(),
+                            project.drillholes.len(),
+                            project.rigs.len(),
+                        )
+                    };
+
+                    let selected = drill_ui.selected_project == Some(project_id);
+                    let label = format!(
+                        "{} ({} drillholes, {} rigs)",
+                        project_name, drillhole_count, rig_count
+                    );
+                    let response = ui.selectable_label(selected, label);
+                    if response.clicked() {
+                        drill_ui.selected_project = Some(project_id);
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Edit style…").clicked() {
+                            drill_ui.style_editor = Some(DrillholeStyleEditor {
+                                project_id,
+                                open: true,
+                            });
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        let mut loaded = drilling.loaded_projects.contains(&project_id);
+                        let load_resp = ui
+                            .toggle_value(&mut loaded, "Load to scene")
+                            .on_hover_text("Toggle visibility of this project in the 3D view");
+                        if load_resp.changed() {
+                            if loaded {
+                                drilling.loaded_projects.insert(project_id);
+                                if let Some(state) =
+                                    scene_layers.nodes.get_mut(&SceneNodeId::Drillholes)
+                                {
+                                    state.visible = true;
+                                }
+                            } else {
+                                drilling.loaded_projects.remove(&project_id);
+                            }
+                            scene_layers.dirty = true;
+                        }
+
+                        if ui.small_button("Edit").clicked() {
+                            drill_ui.drillhole_form.reset();
+                            drill_ui.editor_project = Some(project_id);
+                            drill_ui.selected_project = Some(project_id);
+                        }
+
+                        if ui.small_button("Delete").clicked() {
+                            remove_project = Some(project_id);
+                        }
+
+                        if ui.small_button("Export").clicked() {
+                            // export functionality forthcoming
+                        }
+                    });
+
+                    if drilling.loaded_projects.contains(&project_id) {
+                        let project = &drilling.projects[idx];
+                        ui.indent(format!("drillhole_list_{}", project_id), |ui| {
+                            if project.drillholes.is_empty() {
+                                ui.label("No drillholes defined for this project.");
+                                return;
+                            }
+                            for drillhole in &project.drillholes {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!(
+                                        "{} ({})",
+                                        drillhole.name,
+                                        drillhole.status.label()
+                                    ));
+                                    if ui.small_button("Zoom").clicked() {
+                                        zoom_requests.push(ZoomTarget::Drillhole(drillhole.id));
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    ui.add_space(6.0);
+                }
+
+                if let Some(project_id) = remove_project {
+                    drilling.remove_project(project_id);
+                    drilling.loaded_projects.remove(&project_id);
+                    if drill_ui.selected_project == Some(project_id) {
+                        drill_ui.selected_project = None;
+                    }
+                    if drill_ui.editor_project == Some(project_id) {
+                        drill_ui.editor_project = None;
+                        drill_ui.drillhole_form.reset();
+                    }
+                    if drill_ui
+                        .style_editor
+                        .as_ref()
+                        .map(|editor| editor.project_id)
+                        == Some(project_id)
+                    {
+                        drill_ui.style_editor = None;
+                    }
+                }
+            });
+        }
     }
 
     ui.separator();
@@ -1808,7 +2817,303 @@ fn render_scene_tree(
         }
     }
 
+    draw_data_group_tables(ui, drilling);
+
     ui.separator();
+
+    (zoom_requests, delete_topography)
+}
+
+fn drillhole_style_menu(ui: &mut egui::Ui, style: &mut DrillholeVisualStyle) -> bool {
+    let mut changed = false;
+
+    let mut rgb = {
+        let srgb = style.color.to_srgba();
+        [srgb.red, srgb.green, srgb.blue]
+    };
+    ui.horizontal(|ui| {
+        ui.label("Color");
+        if ui
+            .color_edit_button_rgb(&mut rgb)
+            .on_hover_text("Set drillhole color for this project")
+            .changed()
+        {
+            style.color = Color::srgba(rgb[0], rgb[1], rgb[2], 1.0);
+            changed = true;
+        }
+    });
+
+    let opacity_resp = ui
+        .add(
+            egui::Slider::new(&mut style.opacity, 0.1..=1.0)
+                .text("Opacity")
+                .clamp_to_range(true),
+        )
+        .on_hover_text("Adjust overall opacity for collars and traces");
+    if opacity_resp.changed() {
+        changed = true;
+    }
+
+    let thickness_resp = ui
+        .add(
+            egui::Slider::new(&mut style.trace_radius, 0.05..=0.75)
+                .text("Trace thickness (m)")
+                .clamp_to_range(true),
+        )
+        .on_hover_text("Controls the radius of generated drill traces");
+    if thickness_resp.changed() {
+        changed = true;
+    }
+
+    let cylinder_resp = ui
+        .checkbox(&mut style.use_cylinder, "Render traceline as 3D cylinder")
+        .on_hover_text("Toggle between a simple bar and a round cylinder representation");
+    if cylinder_resp.changed() {
+        changed = true;
+    }
+
+    changed
+}
+
+fn drillhole_style_window(
+    ctx: &egui::Context,
+    drilling: &mut DrillingWorkspace,
+    scene_layers: &mut SceneLayers,
+    ui_state: &mut DrillholeUiState,
+) {
+    let Some(editor) = ui_state.style_editor.as_mut() else {
+        return;
+    };
+
+    let Some(project_name) = drilling
+        .projects
+        .iter()
+        .find(|p| p.id == editor.project_id)
+        .map(|p| p.name.clone())
+    else {
+        ui_state.style_editor = None;
+        return;
+    };
+
+    if !editor.open {
+        ui_state.style_editor = None;
+        return;
+    }
+
+    let mut open = editor.open;
+    let title = format!("Drillhole Style – {}", project_name);
+    egui::Window::new(title)
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            let style = drilling.project_style_mut(editor.project_id);
+            let mut changed = drillhole_style_menu(ui, style);
+
+            ui.add_space(6.0);
+            if ui.button("Reset to defaults").clicked() {
+                *style = DrillholeVisualStyle::default();
+                changed = true;
+            }
+
+            if changed {
+                drilling.mark_changed();
+                scene_layers.dirty = true;
+            }
+        });
+
+    editor.open = open;
+    if !editor.open {
+        ui_state.style_editor = None;
+    }
+}
+
+fn draw_data_group_tables(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
+    ui.add_space(10.0);
+    egui::CollapsingHeader::new("Collar table")
+        .default_open(false)
+        .show(ui, |ui| {
+            draw_collar_table(ui, drilling);
+        });
+
+    egui::CollapsingHeader::new("Survey table")
+        .default_open(false)
+        .show(ui, |ui| {
+            draw_survey_table(ui, drilling);
+        });
+
+    egui::CollapsingHeader::new("Interval table")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label("No interval data yet.");
+        });
+
+    egui::CollapsingHeader::new("Point table")
+        .default_open(false)
+        .show(ui, |ui| {
+            ui.label("No point data yet.");
+        });
+}
+
+fn draw_collar_table(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
+    let has_drillholes = drilling
+        .projects
+        .iter()
+        .any(|project| !project.drillholes.is_empty());
+    if !has_drillholes {
+        ui.label("No drillholes defined yet.");
+        return;
+    }
+
+    egui::ScrollArea::both()
+        .id_source("collar_table_scroll")
+        .show(ui, |ui| {
+            egui::Grid::new("collar_table_grid")
+                .striped(true)
+                .min_col_width(90.0)
+                .show(ui, |ui| {
+                    ui.strong("Project");
+                    ui.strong("Hole ID");
+                    ui.strong("Azimuth (°)");
+                    ui.strong("Dip (°)");
+                    ui.strong("Easting");
+                    ui.strong("Northing");
+                    ui.strong("Elevation");
+                    ui.strong("Depth (m)");
+                    ui.strong("Rig");
+                    ui.strong("Status");
+                    ui.end_row();
+
+                    for project in &drilling.projects {
+                        for drillhole in &project.drillholes {
+                            let collar = &drillhole.collar;
+                            ui.label(&project.name);
+                            ui.label(drillhole.name.clone());
+                            ui.label(format!("{:.1}", drillhole.azimuth_deg));
+                            ui.label(format!("{:.1}", drillhole.dip_deg));
+                            ui.label(format!("{:.2}", collar.easting));
+                            ui.label(format!("{:.2}", collar.northing));
+                            ui.label(format!("{:.2}", collar.elevation));
+                            ui.label(format!("{:.2}", drillhole.planned_depth));
+                            ui.label(rig_display_name(project, drillhole.rig_id));
+                            ui.label(drillhole.status.label());
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+}
+
+fn draw_survey_table(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
+    let has_drillholes = drilling
+        .projects
+        .iter()
+        .any(|project| !project.drillholes.is_empty());
+    if !has_drillholes {
+        ui.label("No surveys available yet.");
+        return;
+    }
+
+    egui::ScrollArea::both()
+        .id_source("survey_table_scroll")
+        .show(ui, |ui| {
+            egui::Grid::new("survey_table_grid")
+                .striped(true)
+                .min_col_width(90.0)
+                .show(ui, |ui| {
+                    ui.strong("Project");
+                    ui.strong("Hole ID");
+                    ui.strong("From (m)");
+                    ui.strong("To (m)");
+                    ui.strong("Azimuth (°)");
+                    ui.strong("Dip (°)");
+                    ui.end_row();
+
+                    for project in &drilling.projects {
+                        for drillhole in &project.drillholes {
+                            let depth = drillhole.planned_depth.max(0.0);
+                            ui.label(&project.name);
+                            ui.label(drillhole.name.clone());
+                            ui.label("0.0");
+                            ui.label(format!("{:.2}", depth));
+                            ui.label(format!("{:.1}", drillhole.azimuth_deg));
+                            ui.label(format!("{:.1}", drillhole.dip_deg));
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+}
+
+fn rig_display_name(project: &DrillingProject, rig_id: Option<u64>) -> String {
+    match rig_id {
+        Some(id) => {
+            if let Some(rig) = project.rigs.iter().find(|r| r.id == id) {
+                if rig.active {
+                    rig.rig_id.clone()
+                } else {
+                    format!("{} (Suspended)", rig.rig_id)
+                }
+            } else {
+                "Removed".into()
+            }
+        }
+        None => "-".into(),
+    }
+}
+
+fn sync_drilling_to_project(session: &mut ProjectSession, drilling: &DrillingWorkspace) {
+    let Some(project) = session.current.as_mut() else {
+        return;
+    };
+
+    let mut collars = Vec::new();
+    let mut surveys = Vec::new();
+
+    for project_data in &drilling.projects {
+        for drillhole in &project_data.drillholes {
+            let collar = &drillhole.collar;
+            collars.push(CollarRecord {
+                hole_id: drillhole.name.clone(),
+                x: collar.easting as f64,
+                y: collar.northing as f64,
+                z: collar.elevation as f64,
+                elevation: Some(collar.elevation as f64),
+            });
+
+            surveys.push(SurveyRecord {
+                hole_id: drillhole.name.clone(),
+                depth: 0.0,
+                azimuth_deg: drillhole.azimuth_deg as f64,
+                dip_deg: drillhole.dip_deg as f64,
+            });
+            let depth = drillhole.planned_depth.max(0.0) as f64;
+            surveys.push(SurveyRecord {
+                hole_id: drillhole.name.clone(),
+                depth,
+                azimuth_deg: drillhole.azimuth_deg as f64,
+                dip_deg: drillhole.dip_deg as f64,
+            });
+        }
+    }
+
+    project.data.collars = collars;
+    project.data.surveys = surveys;
+}
+
+fn autosave_drilling_workspace(session: &mut ProjectSession, workspace: &mut DrillingWorkspace) {
+    let Some(project) = session.current.as_ref() else {
+        return;
+    };
+
+    if !workspace.dirty() {
+        return;
+    }
+
+    if let Err(err) = workspace.save_if_dirty(&project.root) {
+        session.status = Some(format!("Failed to save drilling data: {err}"));
+        session.push_log(format!("Failed to save drilling data: {err}"));
+    }
 }
 
 fn scene_item_ui<FZoom>(
@@ -1864,6 +3169,863 @@ where
 struct CursorDisplay {
     label: String,
     pointer_pos: egui::Pos2,
+    world_point: Vec3,
+}
+
+fn drillhole_manager_ui(
+    ui: &mut egui::Ui,
+    workspace: &mut DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+    scene_layers: &mut SceneLayers,
+    session: &mut ProjectSession,
+) {
+    ui.label("Create a drilling project to organise planned holes.");
+    ui.add_space(6.0);
+    egui::Grid::new("drill_project_create")
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .show(ui, |ui| {
+            ui.label("Project name");
+            ui.text_edit_singleline(&mut ui_state.new_project_name);
+            ui.end_row();
+
+            ui.label("Code prefix");
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(&mut ui_state.new_project_prefix);
+                ui.label("(used for automatic hole naming)");
+            });
+            ui.end_row();
+        });
+
+    if ui
+        .add_enabled(
+            !ui_state.new_project_name.trim().is_empty()
+                && !ui_state.new_project_prefix.trim().is_empty(),
+            egui::Button::new("Add drilling project"),
+        )
+        .clicked()
+    {
+        let name = ui_state.new_project_name.trim().to_owned();
+        let prefix = ui_state.new_project_prefix.trim().to_uppercase();
+        let project_id = {
+            let project = workspace.create_project(name.clone(), prefix.clone());
+            project.id
+        };
+        workspace.loaded_projects.insert(project_id);
+        scene_layers.state_mut(SceneNodeId::Drillholes).visible = true;
+        scene_layers.dirty = true;
+        session.status = Some(format!("Drilling project '{name}' created."));
+        ui_state.new_project_name.clear();
+        ui_state.new_project_prefix = prefix;
+    }
+
+    ui.add_space(12.0);
+    if workspace.projects.is_empty() {
+        ui.label(
+            egui::RichText::new("No drilling projects yet.")
+                .italics()
+                .weak(),
+        );
+        return;
+    }
+
+    egui::Grid::new("drill_project_list")
+        .striped(true)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            ui.strong("Project");
+            ui.strong("Holes");
+            ui.strong("Rigs");
+            ui.strong("Actions");
+            ui.end_row();
+
+            let mut remove_project = None;
+
+            for project in &workspace.projects {
+                let selected = ui_state.selected_project == Some(project.id);
+                if ui
+                    .selectable_label(selected, &project.name)
+                    .on_hover_text("Select project")
+                    .clicked()
+                {
+                    ui_state.selected_project = Some(project.id);
+                }
+
+                ui.label(project.drillholes.len().to_string());
+                ui.label(project.rigs.len().to_string());
+                ui.horizontal(|ui| {
+                    let mut loaded = workspace.loaded_projects.contains(&project.id);
+                    if ui.toggle_value(&mut loaded, "Load").changed() {
+                        if loaded {
+                            workspace.loaded_projects.insert(project.id);
+                            scene_layers.state_mut(SceneNodeId::Drillholes).visible = true;
+                        } else {
+                            workspace.loaded_projects.remove(&project.id);
+                        }
+                        scene_layers.dirty = true;
+                    }
+
+                    if ui.small_button("Edit").clicked() {
+                        ui_state.drillhole_form.reset();
+                        ui_state.editor_project = Some(project.id);
+                        ui_state.selected_project = Some(project.id);
+                    }
+
+                    if ui.small_button("Delete").clicked() {
+                        remove_project = Some(project.id);
+                    }
+
+                    if ui.small_button("Export").clicked() {
+                        // export functionality forthcoming
+                    }
+                });
+
+                ui.end_row();
+            }
+
+            if let Some(project_id) = remove_project {
+                workspace.remove_project(project_id);
+                workspace.loaded_projects.remove(&project_id);
+                if ui_state.selected_project == Some(project_id) {
+                    ui_state.selected_project = None;
+                }
+                if ui_state.editor_project == Some(project_id) {
+                    ui_state.editor_project = None;
+                    ui_state.drillhole_form.reset();
+                }
+                session.status = Some("Drilling project removed.".into());
+            }
+        });
+}
+
+fn drillhole_editor_window(
+    ctx: &egui::Context,
+    workspace: &mut DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+    session: &mut ProjectSession,
+    scene_layers: &mut SceneLayers,
+    preview: &mut DrillholePreview,
+    topography: Option<&TopographyData>,
+) {
+    let Some(project_id) = ui_state.editor_project else {
+        return;
+    };
+
+    let Some(index) = workspace
+        .projects
+        .iter()
+        .position(|project| project.id == project_id)
+    else {
+        ui_state.editor_project = None;
+        return;
+    };
+
+    #[derive(Clone)]
+    struct DrillholeCreateAction {
+        name: String,
+        collar: CollarLocation,
+        azimuth: f32,
+        dip: f32,
+        planned_depth: f32,
+        status: DrillholeStatus,
+        rig_id: Option<u64>,
+        crew_id: Option<u64>,
+    }
+
+    struct DrillholeUpdateAction {
+        id: u64,
+        name: Option<String>,
+        collar: CollarLocation,
+        azimuth: f32,
+        dip: f32,
+        planned_depth: f32,
+        status: DrillholeStatus,
+        rig_id: Option<u64>,
+        crew_id: Option<u64>,
+    }
+
+    struct RigCreateAction {
+        rig_id: String,
+        company: String,
+        shift_length: ShiftLength,
+        plan: ShiftPlan,
+        crews: Vec<CrewEntry>,
+    }
+
+    #[derive(Default)]
+    struct EditorActions {
+        remove_drillhole: Option<u64>,
+        update_drillhole: Option<DrillholeUpdateAction>,
+        add_drillhole: Option<DrillholeCreateAction>,
+        create_rig: Option<RigCreateAction>,
+        status: Option<String>,
+        reset_drill_form: bool,
+        reset_rig_form: bool,
+    }
+
+    impl EditorActions {
+        fn set_status<S: Into<String>>(&mut self, msg: S) {
+            if self.status.is_none() {
+                self.status = Some(msg.into());
+            }
+        }
+    }
+
+    let mut actions = EditorActions::default();
+    let project_snapshot = workspace.projects[index].clone();
+    let project_id = project_snapshot.id;
+    let project_name = project_snapshot.name.clone();
+    let mut open = true;
+    egui::Window::new(format!("Drilling Project: {project_name}"))
+        .open(&mut open)
+        .resizable(true)
+        .scroll([false, true])
+        .show(ctx, |ui| {
+            let project = &project_snapshot;
+            ui.heading("Drillholes");
+            ui.add_space(4.0);
+            if project.drillholes.is_empty() {
+                ui.label(egui::RichText::new("No drillholes defined yet.").italics());
+            } else {
+                egui::Grid::new("drillhole_list")
+                    .num_columns(2)
+                    .striped(true)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        for drillhole in &project.drillholes {
+                            ui.label(format!(
+                                "{} | E {:.2} N {:.2} Z {:.2} | Az {:.1}° Dip {:.1}° | {}",
+                                drillhole.name,
+                                drillhole.collar.easting,
+                                drillhole.collar.northing,
+                                drillhole.collar.elevation,
+                                drillhole.azimuth_deg,
+                                drillhole.dip_deg,
+                                drillhole.status.label()
+                            ));
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Edit").clicked() {
+                                    ui_state.drillhole_form.populate_from(drillhole);
+                                    ui_state.drillhole_form.rig_selection = drillhole.rig_id;
+                                    ui_state.drillhole_form.crew_selection =
+                                        drillhole.crew_ids.first().copied();
+                                }
+                                if ui.small_button("Remove").clicked() {
+                                    actions.remove_drillhole = Some(drillhole.id);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.heading(if ui_state.drillhole_form.edit_id.is_some() {
+                "Edit drillhole"
+            } else {
+                "Add drillhole"
+            });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut ui_state.drillhole_form.name);
+            });
+            ui.horizontal(|ui| {
+                ui.label("Easting");
+                ui.add(egui::DragValue::new(&mut ui_state.drillhole_form.easting).speed(1.0));
+                ui.label("Northing");
+                ui.add(egui::DragValue::new(&mut ui_state.drillhole_form.northing).speed(1.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Elevation");
+                ui.add(egui::DragValue::new(&mut ui_state.drillhole_form.elevation).speed(0.5));
+                if let Some(topo) = topography {
+                    if ui.button("Fit to topo").clicked() {
+                        let east = ui_state.drillhole_form.easting as f64;
+                        let north = ui_state.drillhole_form.northing as f64;
+                        match topo.sample_height(east, north) {
+                            Some(height) => {
+                                ui_state.drillhole_form.elevation = height;
+                                actions.set_status("Elevation fitted to topography.");
+                            }
+                            None => {
+                                actions.set_status("Point is outside topography extent.");
+                            }
+                        }
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                let button_label = if ui_state.awaiting_pick {
+                    "Picking… (click terrain or press to cancel)"
+                } else {
+                    "Pick from scene"
+                };
+                if ui.button(button_label).clicked() {
+                    ui_state.awaiting_pick = !ui_state.awaiting_pick;
+                    if ui_state.awaiting_pick {
+                        actions.set_status("Click the topography to capture collar coordinates.");
+                    }
+                }
+                if ui_state.awaiting_pick && ui.button("Cancel").clicked() {
+                    ui_state.awaiting_pick = false;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("Azimuth");
+                ui.add(
+                    egui::Slider::new(&mut ui_state.drillhole_form.azimuth, 0.0..=359.0)
+                        .suffix("°"),
+                );
+                ui.label("Dip");
+                ui.add(
+                    egui::Slider::new(&mut ui_state.drillhole_form.dip, -90.0..=90.0).suffix("°"),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Planned depth");
+                ui.add(
+                    egui::DragValue::new(&mut ui_state.drillhole_form.planned_depth)
+                        .speed(1.0)
+                        .suffix(" m"),
+                );
+            });
+
+            if !DrillholeStatus::ALL.is_empty() {
+                ui_state.drillhole_form.status_index = ui_state
+                    .drillhole_form
+                    .status_index
+                    .min(DrillholeStatus::ALL.len() - 1);
+            }
+
+            egui::ComboBox::from_label("Status")
+                .selected_text(DrillholeStatus::ALL[ui_state.drillhole_form.status_index].label())
+                .show_ui(ui, |ui| {
+                    for (idx, status) in DrillholeStatus::ALL.iter().enumerate() {
+                        if ui
+                            .selectable_label(
+                                ui_state.drillhole_form.status_index == idx,
+                                status.label(),
+                            )
+                            .clicked()
+                        {
+                            ui_state.drillhole_form.status_index = idx;
+                        }
+                    }
+                });
+
+            if !project.rigs.is_empty() {
+                egui::ComboBox::from_label("Rig")
+                    .selected_text(match ui_state.drillhole_form.rig_selection {
+                        Some(rig_id) => project
+                            .rigs
+                            .iter()
+                            .find(|rig| rig.id == rig_id)
+                            .map(|rig| rig.rig_id.as_str())
+                            .unwrap_or("Unassigned"),
+                        None => "Unassigned",
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                ui_state.drillhole_form.rig_selection.is_none(),
+                                "Unassigned",
+                            )
+                            .clicked()
+                        {
+                            ui_state.drillhole_form.rig_selection = None;
+                            ui_state.drillhole_form.crew_selection = None;
+                        }
+                        for rig in &project.rigs {
+                            if ui
+                                .selectable_label(
+                                    ui_state.drillhole_form.rig_selection == Some(rig.id),
+                                    rig.rig_id.as_str(),
+                                )
+                                .clicked()
+                            {
+                                ui_state.drillhole_form.rig_selection = Some(rig.id);
+                                if !rig.crews.iter().any(|crew| {
+                                    Some(crew.id) == ui_state.drillhole_form.crew_selection
+                                }) {
+                                    ui_state.drillhole_form.crew_selection = None;
+                                }
+                            }
+                        }
+                    });
+
+                if let Some(rig_id) = ui_state.drillhole_form.rig_selection {
+                    if let Some(rig) = project.rigs.iter().find(|rig| rig.id == rig_id) {
+                        if ui_state.drillhole_form.edit_id.is_some() {
+                            let crew_label = ui_state
+                                .drillhole_form
+                                .crew_selection
+                                .and_then(|crew_id| {
+                                    rig.crews.iter().find(|crew| crew.id == crew_id)
+                                })
+                                .map(|crew| format!("{} ({})", crew.name, crew.slot.label()))
+                                .unwrap_or_else(|| "No crew assigned".to_string());
+                            ui.label(format!("Crew: {crew_label}"));
+                        } else {
+                            egui::ComboBox::from_label("Crew")
+                                .selected_text(match ui_state.drillhole_form.crew_selection {
+                                    Some(crew_id) => rig
+                                        .crews
+                                        .iter()
+                                        .find(|crew| crew.id == crew_id)
+                                        .map(|crew| crew.name.as_str())
+                                        .unwrap_or("Unassigned"),
+                                    None => "Unassigned",
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(
+                                            ui_state.drillhole_form.crew_selection.is_none(),
+                                            "Unassigned",
+                                        )
+                                        .clicked()
+                                    {
+                                        ui_state.drillhole_form.crew_selection = None;
+                                    }
+                                    for crew in &rig.crews {
+                                        if ui
+                                            .selectable_label(
+                                                ui_state.drillhole_form.crew_selection
+                                                    == Some(crew.id),
+                                                format!("{} ({})", crew.name, crew.slot.label()),
+                                            )
+                                            .clicked()
+                                        {
+                                            ui_state.drillhole_form.crew_selection = Some(crew.id);
+                                        }
+                                    }
+                                });
+                        }
+                    }
+                }
+            }
+
+            let current_status = DrillholeStatus::ALL[ui_state.drillhole_form.status_index];
+
+            let current_draft = DraftDrillhole {
+                collar: CollarLocation {
+                    easting: ui_state.drillhole_form.easting,
+                    northing: ui_state.drillhole_form.northing,
+                    elevation: ui_state.drillhole_form.elevation,
+                },
+                azimuth: ui_state.drillhole_form.azimuth,
+                dip: ui_state.drillhole_form.dip,
+                planned_depth: ui_state.drillhole_form.planned_depth.max(0.0),
+            };
+
+            preview.data = Some(PendingPreview {
+                project_id,
+                editing_id: ui_state.drillhole_form.edit_id,
+                drillhole: current_draft.clone(),
+            });
+
+            ui.add_space(6.0);
+            let button_label = if ui_state.drillhole_form.edit_id.is_some() {
+                "Apply changes"
+            } else {
+                "Add drillhole"
+            };
+            if ui.button(button_label).clicked() {
+                let status = current_status;
+                let collar = CollarLocation {
+                    easting: ui_state.drillhole_form.easting,
+                    northing: ui_state.drillhole_form.northing,
+                    elevation: ui_state.drillhole_form.elevation,
+                };
+
+                if let Some(edit_id) = ui_state.drillhole_form.edit_id {
+                    let name = ui_state.drillhole_form.name.trim();
+                    actions.update_drillhole = Some(DrillholeUpdateAction {
+                        id: edit_id,
+                        name: if name.is_empty() {
+                            None
+                        } else {
+                            Some(name.to_owned())
+                        },
+                        collar,
+                        azimuth: ui_state.drillhole_form.azimuth,
+                        dip: ui_state.drillhole_form.dip,
+                        planned_depth: ui_state.drillhole_form.planned_depth.max(0.0),
+                        status,
+                        rig_id: ui_state.drillhole_form.rig_selection,
+                        crew_id: ui_state.drillhole_form.crew_selection,
+                    });
+                    actions.set_status("Drillhole details updated.");
+                    actions.reset_drill_form = true;
+                } else {
+                    actions.add_drillhole = Some(DrillholeCreateAction {
+                        name: ui_state.drillhole_form.name.clone(),
+                        collar,
+                        azimuth: ui_state.drillhole_form.azimuth,
+                        dip: ui_state.drillhole_form.dip,
+                        planned_depth: ui_state.drillhole_form.planned_depth.max(0.0),
+                        status,
+                        rig_id: ui_state.drillhole_form.rig_selection,
+                        crew_id: ui_state.drillhole_form.crew_selection,
+                    });
+                    actions.set_status("Drillhole added to project.");
+                    actions.reset_drill_form = true;
+                }
+            }
+
+            ui.add_space(18.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut ui_state.rig_settings_open, "Rig settings");
+                ui.label("Manage drill rigs and crews.");
+            });
+
+            if ui_state.rig_settings_open {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut ui_state.rig_form.rig_id)
+                        .hint_text("Rig identifier"),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ui_state.rig_form.company)
+                        .hint_text("Drilling contractor"),
+                );
+
+                if !ShiftLength::ALL.is_empty() {
+                    let max = ShiftLength::ALL.len() - 1;
+                    ui_state.rig_form.shift_length_index =
+                        ui_state.rig_form.shift_length_index.min(max);
+                }
+
+                let mut shift_length_changed = false;
+                egui::ComboBox::from_label("Shift length")
+                    .selected_text(ShiftLength::ALL[ui_state.rig_form.shift_length_index].label())
+                    .show_ui(ui, |ui| {
+                        for (idx, length) in ShiftLength::ALL.iter().enumerate() {
+                            if ui
+                                .selectable_label(
+                                    ui_state.rig_form.shift_length_index == idx,
+                                    length.label(),
+                                )
+                                .clicked()
+                            {
+                                if ui_state.rig_form.shift_length_index != idx {
+                                    ui_state.rig_form.shift_length_index = idx;
+                                    shift_length_changed = true;
+                                }
+                            }
+                        }
+                    });
+
+                let shift_length = ShiftLength::ALL[ui_state.rig_form.shift_length_index];
+                if shift_length_changed {
+                    normalize_rig_shift_flags(&mut ui_state.rig_form, shift_length);
+                }
+
+                ui.add_space(6.0);
+                render_shift_plan_controls(ui, &mut ui_state.rig_form, shift_length);
+
+                ui.add_space(6.0);
+                ui.label("Crew members");
+                let mut remove_idx = None;
+                for (idx, crew) in ui_state.rig_form.crews.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "{} ({})",
+                            crew.name,
+                            shift_slot_label(crew.slot, shift_length)
+                        ));
+                        if ui.small_button("Remove").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                }
+                if let Some(idx) = remove_idx {
+                    ui_state.rig_form.crews.remove(idx);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ui_state.rig_form.new_crew_name)
+                            .hint_text("Crew member"),
+                    );
+                    let available_slots: &[ShiftSlot] = match shift_length {
+                        ShiftLength::Hours8 => ShiftSlot::ALL,
+                        ShiftLength::Hours12 => &[ShiftSlot::Day, ShiftSlot::Night],
+                    };
+                    ui_state.rig_form.new_crew_slot_index = ui_state
+                        .rig_form
+                        .new_crew_slot_index
+                        .min(available_slots.len() - 1);
+                    egui::ComboBox::from_label("Shift")
+                        .selected_text(shift_slot_label(
+                            available_slots[ui_state.rig_form.new_crew_slot_index],
+                            shift_length,
+                        ))
+                        .show_ui(ui, |ui| {
+                            for (idx, slot) in available_slots.iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        ui_state.rig_form.new_crew_slot_index == idx,
+                                        shift_slot_label(*slot, shift_length),
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.rig_form.new_crew_slot_index = idx;
+                                }
+                            }
+                        });
+                    if ui
+                        .button("Add crew")
+                        .on_hover_text("Add crew member to this rig")
+                        .clicked()
+                    {
+                        if !ui_state.rig_form.new_crew_name.trim().is_empty() {
+                            let available_slots: &[ShiftSlot] = match shift_length {
+                                ShiftLength::Hours8 => ShiftSlot::ALL,
+                                ShiftLength::Hours12 => &[ShiftSlot::Day, ShiftSlot::Night],
+                            };
+                            let slot = available_slots[ui_state.rig_form.new_crew_slot_index];
+                            ui_state.rig_form.crews.push(CrewEntry {
+                                name: ui_state.rig_form.new_crew_name.trim().to_owned(),
+                                slot,
+                            });
+                            ui_state.rig_form.new_crew_name.clear();
+                        } else {
+                            actions.set_status("Crew member name cannot be empty.");
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                if ui.button("Create rig").clicked() {
+                    let rig_id = ui_state.rig_form.rig_id.trim();
+                    let company = ui_state.rig_form.company.trim();
+                    if rig_id.is_empty() {
+                        actions.set_status("Rig ID cannot be empty.");
+                    } else if company.is_empty() {
+                        actions.set_status("Rig company cannot be empty.");
+                    } else {
+                        let shift_length = ShiftLength::ALL[ui_state.rig_form.shift_length_index];
+                        let plan = build_shift_plan_from_form(&ui_state.rig_form, shift_length);
+                        actions.create_rig = Some(RigCreateAction {
+                            rig_id: rig_id.to_owned(),
+                            company: company.to_owned(),
+                            shift_length,
+                            plan,
+                            crews: ui_state.rig_form.crews.clone(),
+                        });
+                        actions.set_status("Rig added to project.");
+                        actions.reset_rig_form = true;
+                    }
+                }
+            }
+
+            ui.add_space(12.0);
+            ui.separator();
+            ui.heading("Rigs");
+            let mut remove_rig = None;
+            if project.rigs.is_empty() {
+                ui.label(egui::RichText::new("No rigs defined yet.").italics());
+            } else {
+                for rig in &project.rigs {
+                    ui.group(|ui| {
+                        let current_active = workspace.projects[index]
+                            .rigs
+                            .iter()
+                            .find(|r| r.id == rig.id)
+                            .map(|r| r.active)
+                            .unwrap_or(true);
+                        let mut new_active = current_active;
+                        ui.horizontal(|ui| {
+                            ui.strong(&rig.rig_id);
+                            ui.label(&rig.company);
+                            if ui.checkbox(&mut new_active, "Active").changed() {
+                                if let Some(actual) = workspace.projects[index]
+                                    .rigs
+                                    .iter_mut()
+                                    .find(|r| r.id == rig.id)
+                                {
+                                    actual.active = new_active;
+                                    workspace.mark_changed();
+                                }
+                            }
+                            if !new_active {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(200, 90, 90),
+                                    "(Suspended)",
+                                );
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                remove_rig = Some(rig.id);
+                            }
+                        });
+                        ui.label(format!("Shift length: {}", rig.shift_length_hours.label()));
+                        let summary = shift_plan_summary(&rig.shift_plan, rig.shift_length_hours);
+                        ui.label(format!("Shifts: {summary}"));
+                        if rig.crews.is_empty() {
+                            ui.label("Crews: none");
+                        } else {
+                            ui.collapsing("Crews", |ui| {
+                                for crew in &rig.crews {
+                                    ui.label(format!(
+                                        "{} – {}",
+                                        crew.name,
+                                        shift_slot_label(crew.slot, rig.shift_length_hours)
+                                    ));
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+
+            if let Some(rig_id) = remove_rig {
+                let project_mut = &mut workspace.projects[index];
+                project_mut.rigs.retain(|rig| rig.id != rig_id);
+                for hole in &mut project_mut.drillholes {
+                    if hole.rig_id == Some(rig_id) {
+                        hole.rig_id = None;
+                        hole.crew_ids.clear();
+                    }
+                }
+                workspace.mark_changed();
+            }
+        });
+
+    if !open {
+        ui_state.editor_project = None;
+        ui_state.drillhole_form.reset();
+        ui_state.awaiting_pick = false;
+        preview.data = None;
+        return;
+    }
+
+    let EditorActions {
+        remove_drillhole,
+        update_drillhole,
+        add_drillhole,
+        create_rig,
+        mut status,
+        reset_drill_form,
+        reset_rig_form,
+    } = actions;
+
+    let mut reset_drill_form = reset_drill_form;
+    let reset_rig_form = reset_rig_form;
+
+    if let Some(id) = remove_drillhole {
+        let project = &mut workspace.projects[index];
+        if project.remove_drillhole(id).is_some() {
+            if status.is_none() {
+                status = Some("Drillhole removed.".into());
+            }
+            if ui_state.drillhole_form.edit_id == Some(id) {
+                reset_drill_form = true;
+            }
+            scene_layers.dirty = true;
+            workspace.mark_changed();
+        }
+    }
+
+    if let Some(update) = update_drillhole {
+        let resolved_name = if let Some(name) = update.name.clone() {
+            name
+        } else {
+            let project = &mut workspace.projects[index];
+            project.generate_drillhole_name()
+        };
+
+        let project = &mut workspace.projects[index];
+        if let Some(drillhole) = project.drillholes.iter_mut().find(|d| d.id == update.id) {
+            drillhole.name = resolved_name;
+            drillhole.collar = update.collar;
+            drillhole.azimuth_deg = update.azimuth;
+            drillhole.dip_deg = update.dip;
+            drillhole.planned_depth = update.planned_depth;
+            drillhole.status = update.status;
+            drillhole.rig_id = update.rig_id;
+            drillhole.crew_ids = update.crew_id.into_iter().collect();
+            scene_layers.dirty = true;
+            workspace.mark_changed();
+        } else if status.is_none() {
+            status = Some("Selected drillhole no longer exists.".into());
+        }
+    }
+
+    if let Some(create) = add_drillhole {
+        let new_id = workspace.next_drillhole_id();
+        let trimmed_name = create.name.trim();
+        let final_name = if trimmed_name.is_empty() {
+            let project = &mut workspace.projects[index];
+            project.generate_drillhole_name()
+        } else {
+            trimmed_name.to_owned()
+        };
+
+        let drillhole = Drillhole {
+            id: new_id,
+            name: final_name,
+            collar: create.collar,
+            azimuth_deg: create.azimuth,
+            dip_deg: create.dip,
+            planned_depth: create.planned_depth,
+            status: create.status,
+            rig_id: create.rig_id,
+            crew_ids: create.crew_id.into_iter().collect(),
+        };
+
+        let project = &mut workspace.projects[index];
+        let project_id = project.id;
+        project.add_drillhole(drillhole);
+        workspace.loaded_projects.insert(project_id);
+        if let Some(layer) = scene_layers.nodes.get_mut(&SceneNodeId::Drillholes) {
+            layer.visible = true;
+        }
+        scene_layers.dirty = true;
+        workspace.mark_changed();
+    }
+
+    if let Some(rig_action) = create_rig {
+        let rig_entry_id = workspace.next_rig_id();
+        let mut crews = Vec::with_capacity(rig_action.crews.len());
+        for entry in &rig_action.crews {
+            let crew_id = workspace.next_crew_id();
+            crews.push(DrillingCrew {
+                id: crew_id,
+                name: entry.name.clone(),
+                slot: entry.slot,
+            });
+        }
+
+        let project = &mut workspace.projects[index];
+        project.rigs.push(Rig {
+            id: rig_entry_id,
+            rig_id: rig_action.rig_id,
+            company: rig_action.company,
+            shift_length_hours: rig_action.shift_length,
+            shift_plan: rig_action.plan,
+            crews,
+            active: true,
+        });
+        workspace.mark_changed();
+    }
+
+    if reset_drill_form {
+        ui_state.drillhole_form.reset();
+        ui_state.awaiting_pick = false;
+        preview.data = None;
+    }
+    if reset_rig_form {
+        ui_state.rig_form.reset();
+    }
+    if let Some(status) = status {
+        session.status = Some(status);
+    }
 }
 
 fn draw_orientation_gizmo(
@@ -2114,7 +4276,7 @@ fn gather_cursor_info(
     transform: &GlobalTransform,
     camera: &Camera,
     topography: Option<&TopographyData>,
-) -> Option<(CursorDisplay, Vec3)> {
+) -> Option<CursorDisplay> {
     let topo = topography?;
     let cursor_pos = window.cursor_position()?;
     let pixels_per_point = ctx.pixels_per_point();
@@ -2140,26 +4302,45 @@ fn gather_cursor_info(
     let easting = world_point.x;
     let northing = world_point.z;
     let height = sample_topography_height(topo, easting, northing)?;
+    let adjusted_point = Vec3::new(easting, height, northing);
 
-    let display = CursorDisplay {
+    Some(CursorDisplay {
         label: format!("E {:.2} m  N {:.2} m  Z {:.2} m", easting, northing, height),
         pointer_pos,
-    };
-
-    Some((display, world_point))
+        world_point: adjusted_point,
+    })
 }
 
-fn draw_cursor_label(ctx: &egui::Context, viewport_rect: egui::Rect, display: &CursorDisplay) {
+fn draw_cursor_label(
+    ctx: &egui::Context,
+    viewport_rect: egui::Rect,
+    display: &CursorDisplay,
+) -> bool {
     let pos = egui::pos2(viewport_rect.max.x - 220.0, viewport_rect.min.y + 16.0);
+    let mut copied = false;
     egui::Area::new(egui::Id::new("cursor_overlay"))
         .current_pos(pos)
         .show(ctx, |ui| {
-            ui.label(
-                egui::RichText::new(&display.label)
-                    .monospace()
-                    .color(egui::Color32::from_rgb(230, 230, 230)),
+            let response = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&display.label)
+                        .monospace()
+                        .color(egui::Color32::from_rgb(230, 230, 230)),
+                )
+                .sense(egui::Sense::click()),
             );
+            response.context_menu(|ui| {
+                if ui.button("Copy coordinates").clicked() {
+                    ctx.copy_text(display.label.clone());
+                    copied = true;
+                    ui.close_menu();
+                }
+            });
+            if response.hovered() {
+                ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+            }
         });
+    copied
 }
 
 fn draw_cursor_crosshair(ctx: &egui::Context, display: &CursorDisplay) {
@@ -2213,13 +4394,21 @@ fn sample_topography_height(
     let rel_x = (world_x - topography.origin[0] as f32) / topography.resolution;
     let rel_z = (world_z - topography.origin[2] as f32) / topography.resolution;
 
-    if rel_x < 0.0
-        || rel_z < 0.0
-        || rel_x > (topography.grid_size[0] - 1) as f32
-        || rel_z > (topography.grid_size[1] - 1) as f32
+    let max_x = (topography.grid_size[0] - 1) as f32;
+    let max_z = (topography.grid_size[1] - 1) as f32;
+
+    if rel_x.is_nan()
+        || rel_z.is_nan()
+        || rel_x < -1e-3
+        || rel_z < -1e-3
+        || rel_x > max_x + 1e-3
+        || rel_z > max_z + 1e-3
     {
         return None;
     }
+
+    let rel_x = rel_x.clamp(0.0, max_x);
+    let rel_z = rel_z.clamp(0.0, max_z);
 
     let x0 = rel_x.floor() as usize;
     let z0 = rel_z.floor() as usize;
@@ -2323,5 +4512,595 @@ fn human_error(err: FreeFrogError) -> String {
             format!("{}", path.display())
         }
         other => other.to_string(),
+    }
+}
+
+fn update_drillhole_scene(
+    mut commands: Commands,
+    session: Res<ProjectSession>,
+    drilling: Res<DrillingWorkspace>,
+    preview: Res<DrillholePreview>,
+    scene_layers: Res<SceneLayers>,
+    mut scene_state: ResMut<WorkspaceSceneState>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    roots: Query<Entity, With<WorkspaceSceneRoot>>,
+) {
+    let Some(_project) = session.current.as_ref() else {
+        clear_drillhole_projects(&mut commands, &mut scene_state);
+        scene_state.preview = None;
+        return;
+    };
+
+    let Some(root_entity) = roots.iter().next() else {
+        return;
+    };
+
+    let drill_root = ensure_drill_root(&mut commands, &mut scene_state, root_entity);
+
+    let layer_visible = scene_layers.visible(SceneNodeId::Drillholes);
+    commands.entity(drill_root).insert(if layer_visible {
+        Visibility::Visible
+    } else {
+        Visibility::Hidden
+    });
+
+    let loaded_set = drilling.loaded_projects.clone();
+    if scene_state.drilling_version != drilling.version
+        || scene_state.loaded_drill_projects != loaded_set
+    {
+        clear_drillhole_projects(&mut commands, &mut scene_state);
+        rebuild_drillhole_projects(
+            &mut commands,
+            &mut scene_state,
+            drill_root,
+            &drilling,
+            &mut meshes,
+            &mut materials,
+            layer_visible,
+        );
+        scene_state.drilling_version = drilling.version;
+        scene_state.loaded_drill_projects = loaded_set;
+    }
+
+    update_drillhole_preview_entities(
+        &mut commands,
+        &mut scene_state,
+        drill_root,
+        &drilling,
+        &preview,
+        &mut meshes,
+        &mut materials,
+        layer_visible,
+    );
+
+    // ensure any hidden markers due to preview are restored when preview vanishes
+    if scene_state.preview.is_none() {
+        restore_hidden_drillholes(&mut commands, &scene_state);
+    }
+}
+
+fn ensure_drill_root(
+    commands: &mut Commands,
+    scene_state: &mut WorkspaceSceneState,
+    root_entity: Entity,
+) -> Entity {
+    if let Some(entity) = scene_state.entities.get(&SceneNodeId::Drillholes) {
+        *entity
+    } else {
+        let entity = commands
+            .spawn((Name::new("Drillholes"), SpatialBundle::default()))
+            .set_parent(root_entity)
+            .id();
+        scene_state.entities.insert(SceneNodeId::Drillholes, entity);
+        entity
+    }
+}
+
+fn clear_drillhole_projects(commands: &mut Commands, scene_state: &mut WorkspaceSceneState) {
+    if let Some(preview_render) = scene_state.preview.take() {
+        if let Some(entity) = commands.get_entity(preview_render.point) {
+            entity.despawn_recursive();
+        }
+        if let Some(entity) = commands.get_entity(preview_render.trace) {
+            entity.despawn_recursive();
+        }
+        if let Some(hidden_id) = preview_render.hidden_drillhole {
+            set_drillhole_visibility(
+                commands,
+                scene_state,
+                preview_render.project_id,
+                hidden_id,
+                true,
+            );
+        }
+    }
+
+    for render in scene_state.drilling_projects.values() {
+        if let Some(entity) = commands.get_entity(render.root) {
+            entity.despawn_recursive();
+        }
+    }
+    scene_state.drilling_projects.clear();
+    scene_state.drillhole_positions.clear();
+}
+
+fn rebuild_drillhole_projects(
+    commands: &mut Commands,
+    scene_state: &mut WorkspaceSceneState,
+    drill_root: Entity,
+    drilling: &DrillingWorkspace,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    visible: bool,
+) {
+    scene_state.drillhole_positions.clear();
+
+    for project in &drilling.projects {
+        if !drilling.loaded_projects.contains(&project.id) {
+            continue;
+        }
+
+        let style = drilling.project_style(project.id);
+        let project_root = commands
+            .spawn((
+                Name::new(format!("Drilling Project {}", project.name)),
+                SpatialBundle {
+                    visibility: if visible {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Hidden
+                    },
+                    ..default()
+                },
+            ))
+            .set_parent(drill_root)
+            .id();
+
+        let mut drillhole_map = HashMap::new();
+        for drillhole in &project.drillholes {
+            let (render_instance, position) = spawn_drillhole_instance(
+                commands,
+                project_root,
+                meshes,
+                materials,
+                drillhole,
+                &style,
+            );
+            drillhole_map.insert(drillhole.id, render_instance);
+            scene_state
+                .drillhole_positions
+                .insert(drillhole.id, position);
+        }
+
+        scene_state.drilling_projects.insert(
+            project.id,
+            DrillProjectRender {
+                root: project_root,
+                drillholes: drillhole_map,
+            },
+        );
+    }
+}
+
+fn spawn_drillhole_instance(
+    commands: &mut Commands,
+    parent: Entity,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    drillhole: &Drillhole,
+    style: &DrillholeVisualStyle,
+) -> (DrillholeRenderInstance, Vec3) {
+    let start = Vec3::new(
+        drillhole.collar.easting,
+        drillhole.collar.elevation,
+        drillhole.collar.northing,
+    );
+    let direction_raw = drillhole_direction(drillhole.azimuth_deg, drillhole.dip_deg);
+    let direction = if direction_raw.length_squared() > f32::EPSILON {
+        direction_raw.normalize()
+    } else {
+        Vec3::NEG_Y
+    };
+    let length = drillhole.planned_depth.max(0.5);
+    let mid = start + direction * (length * 0.5);
+
+    let trace_radius = style.trace_radius.clamp(0.02, 2.0);
+    let collar_radius = (trace_radius * 1.6).clamp(0.04, 3.0);
+
+    let color_linear = style.color.to_linear();
+    let style_srgba = style.color.to_srgba();
+    let base_color = Color::srgba(
+        style_srgba.red,
+        style_srgba.green,
+        style_srgba.blue,
+        style.opacity,
+    );
+    let alpha_mode = if style.opacity < 0.999 {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    };
+    let material_handle = materials.add(StandardMaterial {
+        base_color,
+        alpha_mode,
+        emissive: color_linear * 0.0,
+        perceptual_roughness: 0.6,
+        metallic: 0.0,
+        reflectance: 0.1,
+        ..default()
+    });
+
+    let sphere_mesh = meshes.add(Mesh::from(Sphere::new(collar_radius)));
+    let point = commands
+        .spawn((
+            Name::new(format!("{} Collar", drillhole.name)),
+            PbrBundle {
+                mesh: sphere_mesh,
+                material: material_handle.clone(),
+                transform: Transform::from_translation(start),
+                visibility: if style.opacity < 0.999 {
+                    Visibility::Visible
+                } else {
+                    Visibility::Visible
+                },
+                ..default()
+            },
+            HighlightPulse {
+                base_color,
+                speed: 2.4,
+                phase: (drillhole.id as f32) * 0.37,
+                material: material_handle.clone(),
+            },
+        ))
+        .set_parent(parent)
+        .id();
+
+    let rotation = if direction.length_squared() > f32::EPSILON {
+        Quat::from_rotation_arc(Vec3::Y, direction)
+    } else {
+        Quat::IDENTITY
+    };
+    let trace_mesh = if style.use_cylinder {
+        meshes.add(Mesh::from(Cylinder::new(trace_radius, length)))
+    } else {
+        meshes.add(Mesh::from(Cuboid::new(
+            trace_radius * 2.0,
+            length,
+            trace_radius * 2.0,
+        )))
+    };
+    let trace = commands
+        .spawn((
+            Name::new(format!("{} Trace", drillhole.name)),
+            PbrBundle {
+                mesh: trace_mesh,
+                material: material_handle.clone(),
+                transform: Transform {
+                    translation: mid,
+                    rotation,
+                    scale: Vec3::ONE,
+                },
+                visibility: if style.opacity < 0.999 {
+                    Visibility::Visible
+                } else {
+                    Visibility::Visible
+                },
+                ..default()
+            },
+            HighlightPulse {
+                base_color,
+                speed: 2.4,
+                phase: (drillhole.id as f32) * 0.37 + 1.3,
+                material: material_handle.clone(),
+            },
+        ))
+        .set_parent(parent)
+        .id();
+
+    (DrillholeRenderInstance { point, trace }, start)
+}
+
+fn update_drillhole_preview_entities(
+    commands: &mut Commands,
+    scene_state: &mut WorkspaceSceneState,
+    drill_root: Entity,
+    drilling: &DrillingWorkspace,
+    preview: &DrillholePreview,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    visible: bool,
+) {
+    let Some(preview_data) = preview.data.as_ref() else {
+        if let Some(preview_render) = scene_state.preview.take() {
+            commands.entity(preview_render.point).despawn_recursive();
+            commands.entity(preview_render.trace).despawn_recursive();
+            if let Some(hidden_id) = preview_render.hidden_drillhole {
+                set_drillhole_visibility(
+                    commands,
+                    scene_state,
+                    preview_render.project_id,
+                    hidden_id,
+                    true,
+                );
+            }
+        }
+        return;
+    };
+
+    if !drilling.loaded_projects.contains(&preview_data.project_id) {
+        if let Some(preview_render) = scene_state.preview.take() {
+            if let Some(entity) = commands.get_entity(preview_render.point) {
+                entity.despawn_recursive();
+            }
+            if let Some(entity) = commands.get_entity(preview_render.trace) {
+                entity.despawn_recursive();
+            }
+            if let Some(hidden_id) = preview_render.hidden_drillhole {
+                set_drillhole_visibility(
+                    commands,
+                    scene_state,
+                    preview_render.project_id,
+                    hidden_id,
+                    true,
+                );
+            }
+        }
+        return;
+    }
+
+    if let Some(existing_preview) = scene_state.preview.as_ref() {
+        if let Some(hidden_id) = existing_preview.hidden_drillhole {
+            if existing_preview.project_id != preview_data.project_id
+                || Some(hidden_id) != preview_data.editing_id
+            {
+                set_drillhole_visibility(
+                    commands,
+                    scene_state,
+                    existing_preview.project_id,
+                    hidden_id,
+                    true,
+                );
+            }
+        }
+    }
+
+    if let Some(edit_id) = preview_data.editing_id {
+        set_drillhole_visibility(
+            commands,
+            scene_state,
+            preview_data.project_id,
+            edit_id,
+            false,
+        );
+    }
+
+    let style = drilling.project_style(preview_data.project_id);
+    let draft = &preview_data.drillhole;
+    let start = Vec3::new(
+        draft.collar.easting,
+        draft.collar.elevation,
+        draft.collar.northing,
+    );
+    let direction_raw = drillhole_direction(draft.azimuth, draft.dip);
+    let direction = if direction_raw.length_squared() > f32::EPSILON {
+        direction_raw.normalize()
+    } else {
+        Vec3::NEG_Y
+    };
+    let length = draft.planned_depth.max(0.5);
+    let mid = start + direction * (length * 0.5);
+
+    let parent_entity = scene_state
+        .drilling_projects
+        .get(&preview_data.project_id)
+        .map(|p| p.root)
+        .unwrap_or(drill_root);
+
+    let trace_radius = style.trace_radius.clamp(0.02, 2.0);
+    let collar_radius = (trace_radius * 1.6).clamp(0.04, 3.0);
+
+    let style_srgba = style.color.to_srgba();
+    let preview_color = Color::srgba(
+        style_srgba.red,
+        style_srgba.green,
+        style_srgba.blue,
+        style.opacity,
+    );
+    let preview_emissive = preview_color.to_linear() * 0.4;
+    let alpha_mode = if style.opacity < 0.999 {
+        AlphaMode::Blend
+    } else {
+        AlphaMode::Opaque
+    };
+    let material_handle = materials.add(StandardMaterial {
+        base_color: preview_color,
+        emissive: preview_emissive,
+        perceptual_roughness: 0.4,
+        metallic: 0.0,
+        reflectance: 0.08,
+        alpha_mode,
+        ..default()
+    });
+
+    let collar_mesh_handle = meshes.add(Mesh::from(Sphere::new(collar_radius)));
+    let trace_mesh_handle = if style.use_cylinder {
+        meshes.add(Mesh::from(Cylinder::new(trace_radius, length)))
+    } else {
+        meshes.add(Mesh::from(Cuboid::new(
+            trace_radius * 2.0,
+            length,
+            trace_radius * 2.0,
+        )))
+    };
+
+    let create_entities = scene_state.preview.is_none();
+    if create_entities {
+        let point = commands
+            .spawn((
+                Name::new("Drillhole preview point"),
+                PbrBundle {
+                    mesh: collar_mesh_handle.clone(),
+                    material: material_handle.clone(),
+                    transform: Transform::from_translation(start),
+                    visibility: if visible {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Hidden
+                    },
+                    ..default()
+                },
+                DrillholePreviewMarker,
+                HighlightPulse {
+                    base_color: preview_color,
+                    speed: 3.0,
+                    phase: 0.0,
+                    material: material_handle.clone(),
+                },
+            ))
+            .set_parent(parent_entity)
+            .id();
+
+        let rotation = if direction.length_squared() > f32::EPSILON {
+            Quat::from_rotation_arc(Vec3::Y, direction)
+        } else {
+            Quat::IDENTITY
+        };
+        let trace = commands
+            .spawn((
+                Name::new("Drillhole preview trace"),
+                PbrBundle {
+                    mesh: trace_mesh_handle.clone(),
+                    material: material_handle.clone(),
+                    transform: Transform {
+                        translation: mid,
+                        rotation,
+                        scale: Vec3::ONE,
+                    },
+                    visibility: if visible {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Hidden
+                    },
+                    ..default()
+                },
+                DrillholePreviewMarker,
+                HighlightPulse {
+                    base_color: preview_color,
+                    speed: 3.0,
+                    phase: 1.1,
+                    material: material_handle.clone(),
+                },
+            ))
+            .set_parent(parent_entity)
+            .id();
+
+        scene_state.preview = Some(DrillholePreviewRender {
+            point,
+            trace,
+            hidden_drillhole: preview_data.editing_id,
+            project_id: preview_data.project_id,
+        });
+    } else if let Some(preview_render) = scene_state.preview.as_mut() {
+        let rotation = if direction.length_squared() > f32::EPSILON {
+            Quat::from_rotation_arc(Vec3::Y, direction)
+        } else {
+            Quat::IDENTITY
+        };
+        if let Some(mut entity) = commands.get_entity(preview_render.point) {
+            entity.insert(collar_mesh_handle.clone());
+            entity.insert(Transform::from_translation(start));
+            entity.insert(material_handle.clone());
+            entity.insert(HighlightPulse {
+                base_color: preview_color,
+                speed: 3.0,
+                phase: 0.0,
+                material: material_handle.clone(),
+            });
+            entity.insert(if visible {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            });
+        }
+        if let Some(mut entity) = commands.get_entity(preview_render.trace) {
+            entity.insert(trace_mesh_handle.clone());
+            entity.insert(Transform {
+                translation: mid,
+                rotation,
+                scale: Vec3::ONE,
+            });
+            entity.insert(material_handle.clone());
+            entity.insert(HighlightPulse {
+                base_color: preview_color,
+                speed: 3.0,
+                phase: 1.1,
+                material: material_handle.clone(),
+            });
+            entity.insert(if visible {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            });
+        }
+        preview_render.hidden_drillhole = preview_data.editing_id;
+        preview_render.project_id = preview_data.project_id;
+    }
+}
+
+fn restore_hidden_drillholes(commands: &mut Commands, scene_state: &WorkspaceSceneState) {
+    for project in scene_state.drilling_projects.values() {
+        for instance in project.drillholes.values() {
+            if let Some(mut entity) = commands.get_entity(instance.point) {
+                entity.insert(Visibility::Visible);
+            }
+            if let Some(mut entity) = commands.get_entity(instance.trace) {
+                entity.insert(Visibility::Visible);
+            }
+        }
+    }
+}
+
+fn drillhole_direction(azimuth_deg: f32, dip_deg: f32) -> Vec3 {
+    let azimuth = azimuth_deg.to_radians();
+    let dip = dip_deg.to_radians();
+    let horizontal = Vec3::new(azimuth.sin(), 0.0, azimuth.cos());
+    let cos_dip = dip.cos();
+    let sin_dip = dip.sin();
+    Vec3::new(horizontal.x * cos_dip, sin_dip, horizontal.z * cos_dip)
+}
+
+fn set_drillhole_visibility(
+    commands: &mut Commands,
+    scene_state: &WorkspaceSceneState,
+    project_id: u64,
+    drillhole_id: u64,
+    visible: bool,
+) {
+    if let Some(project_render) = scene_state.drilling_projects.get(&project_id) {
+        if let Some(instance) = project_render.drillholes.get(&drillhole_id) {
+            let vis = if visible {
+                Visibility::Visible
+            } else {
+                Visibility::Hidden
+            };
+            commands.entity(instance.point).insert(vis);
+            commands.entity(instance.trace).insert(vis);
+        }
+    }
+}
+
+fn animate_highlight_pulse(
+    time: Res<Time>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    query: Query<&HighlightPulse>,
+) {
+    let t = time.elapsed_seconds();
+    for pulse in query.iter() {
+        if let Some(material) = materials.get_mut(&pulse.material) {
+            let base = pulse.base_color.to_linear();
+            let intensity = 0.5 + 0.5 * (t * pulse.speed + pulse.phase).sin();
+            material.emissive = base * (0.15 + 0.85 * intensity);
+        }
     }
 }

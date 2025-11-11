@@ -1,4 +1,4 @@
-//! Core geological domain entities for FreeFrog GEO.
+//! Core geological domain entities for Geoseek Greenfield.
 
 pub mod assay;
 pub mod collar;

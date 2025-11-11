@@ -2,7 +2,7 @@
 name = "freefrog_app"
 version = "0.1.0"
 edition = "2021"
-description = "FreeFrog GEO desktop Bevy application"
+description = "Geoseek Greenfield desktop application"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -16,3 +16,4 @@ freefrog_geodata = { path = "../crates/geodata" }
 freefrog_modeling = { path = "../crates/modeling" }
 freefrog_viz = { path = "../crates/viz" }
 freefrog_ui = { path = "../crates/ui" }
+winit = { workspace = true }

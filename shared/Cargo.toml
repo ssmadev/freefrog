@@ -2,7 +2,7 @@
 name = "shared"
 version = "0.1.0"
 edition = "2021"
-description = "Shared types and utilities for FreeFrog GEO workspace"
+description = "Shared types and utilities for the Geoseek Greenfield workspace"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
@@ -11,5 +11,6 @@ csv = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-once_cell = "1.19"
+once_cell = { workspace = true }
+image = { workspace = true }
 parking_lot = "0.12"

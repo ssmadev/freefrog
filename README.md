@@ -1,6 +1,6 @@
-# FreeFrog GEO
+# Geoseek Greenfield
 
-FreeFrog GEO is an open-source, code-first 3D drilling planning and geological modeling toolkit built with Rust and Bevy. The project targets geologists, engineers, researchers, and developers who need transparent, scriptable workflows for quickly visualising boreholes, planning new drilling campaigns, and prototyping implicit geological models.
+Geoseek Greenfield is an open-source, code-first 3D drilling planning and geological modeling toolkit built with Rust and Bevy. The project targets geologists, engineers, researchers, and developers who need transparent, scriptable workflows for quickly visualising boreholes, planning new drilling campaigns, and prototyping implicit geological models.
 
 ## Goals
 - Import exploration datasets from CSV (COLLAR, SURVEY, ASSAY, LITHO) plus project metadata.
@@ -27,7 +27,7 @@ You may choose the license that best fits your needs.
 
 ## Workspace Layout
 ```
-FreeFrog GEO/
+Geoseek Greenfield/
 ├── Cargo.toml           # Workspace manifest & shared dependencies
 ├── README.md            # Project overview
 ├── LICENSE-APACHE       # Apache-2.0 license text
@@ -40,7 +40,6 @@ FreeFrog GEO/
 │   ├── ui/
 │   └── viz/
 ├── shared/              # Shared utilities and core types
-├── assets/              # Runtime assets (materials, shaders, icons)
 └── data/                # Example projects and sample datasets
 ```
 
@@ -52,6 +51,6 @@ FreeFrog GEO/
 Detailed setup instructions and module documentation will be added as the implementation progresses.
 
 ## SRTM Topography Pipeline
-- During project creation FreeFrog GEO downloads the SRTM 1 arc-second tiles covering the licence polygon, clips the DEM to the licence footprint, and generates a 10 m resolution mesh that is added to the 3D workspace.
+- During project creation Geoseek Greenfield downloads the SRTM 1 arc-second tiles covering the licence polygon, clips the DEM to the licence footprint, and generates a 10 m resolution mesh that is added to the 3D workspace.
 - Provide NASA Earthdata credentials via the `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD` environment variables to access the official distribution; if authentication fails, the downloader automatically falls back to the open AWS S3 mirror.
 - Progress is streamed into the in-app console while the project is being created, so you can follow download and processing steps before the workspace opens.

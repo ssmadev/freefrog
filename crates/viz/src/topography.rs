@@ -1,4 +1,5 @@
 use bevy::prelude::*;
+use bevy::render::alpha::AlphaMode;
 use bevy::render::render_asset::RenderAssetUsages;
 use bevy::render::render_resource::Face;
 use freefrog_io::TopographyData;
@@ -17,6 +18,14 @@ pub fn spawn_topography(
 
     let mut material = StandardMaterial {
         base_color: color,
+        alpha_mode: {
+            let alpha = color.to_srgba().alpha;
+            if alpha < 0.999 {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            }
+        },
         perceptual_roughness: 0.9,
         metallic: 0.0,
         reflectance: 0.05,

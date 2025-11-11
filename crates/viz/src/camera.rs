@@ -21,7 +21,9 @@ pub struct SunLightSettings {
 #[derive(Resource, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MouseControlSettings {
     pub orbit_sensitivity: f32,
+    pub pan_sensitivity: f32,
     pub zoom_sensitivity: f32,
+    pub smoothing: f32,
 }
 
 #[derive(Resource, Default, Clone, Copy)]
@@ -42,8 +44,10 @@ impl Default for SunLightSettings {
 impl Default for MouseControlSettings {
     fn default() -> Self {
         Self {
-            orbit_sensitivity: 0.05,
-            zoom_sensitivity: 1.0,
+            orbit_sensitivity: 0.02,
+            pan_sensitivity: 0.6,
+            zoom_sensitivity: 0.5,
+            smoothing: 12.0,
         }
     }
 }
@@ -177,13 +181,13 @@ fn camera_controller_system(
         }
 
         let prev_focus = controller.focus;
-        let lerp_alpha = (10.0 * time.delta_seconds()).clamp(0.0, 1.0);
+        let lerp_alpha = (mouse_settings.smoothing * time.delta_seconds()).clamp(0.0, 1.0);
         controller.focus = controller.focus.lerp(controller.target_focus, lerp_alpha);
         let focus_changed = controller.focus.distance(prev_focus) > 0.0001;
 
         let orbit_speed = controller.mouse_sensitivity
-            * (controller.distance.max(1.0) / 25.0)
-            * mouse_settings.orbit_sensitivity.clamp(0.005, 1.0);
+            * (controller.distance.max(1.0) / 30.0)
+            * mouse_settings.orbit_sensitivity.clamp(0.001, 0.5);
 
         if left_held && mouse_delta.length_squared() > 0.0 {
             controller.yaw -= mouse_delta.x * orbit_speed;
@@ -196,7 +200,7 @@ fn camera_controller_system(
             std::f32::consts::FRAC_PI_2 - 0.01,
         );
 
-        let zoom_scale = mouse_settings.zoom_sensitivity.clamp(0.05, 10.0);
+        let zoom_scale = mouse_settings.zoom_sensitivity.clamp(0.05, 5.0);
 
         if right_held && mouse_delta.length_squared() > 0.0 {
             controller.distance -= mouse_delta.y
@@ -219,6 +223,21 @@ fn camera_controller_system(
         controller.distance = controller
             .distance
             .clamp(controller.min_distance, controller.max_distance);
+
+        let middle_held = mouse_buttons.pressed(MouseButton::Middle);
+        if middle_held && mouse_delta.length_squared() > 0.0 {
+            let right = (transform.right().normalize_or_zero())
+                * -mouse_delta.x
+                * controller.distance.max(1.0)
+                * 0.001
+                * mouse_settings.pan_sensitivity;
+            let up = transform.up().normalize_or_zero()
+                * mouse_delta.y
+                * controller.distance.max(1.0)
+                * 0.001
+                * mouse_settings.pan_sensitivity;
+            controller.target_focus += right + up;
+        }
 
         if rotation_changed || distance_changed || focus_changed {
             let rotation = Quat::from_euler(EulerRot::YXZ, controller.yaw, controller.pitch, 0.0);

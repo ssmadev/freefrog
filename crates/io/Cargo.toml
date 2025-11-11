@@ -2,7 +2,7 @@
 name = "freefrog_io"
 version = "0.1.0"
 edition = "2021"
-description = "Data ingestion and project configuration loaders for FreeFrog GEO"
+description = "Data ingestion and project configuration loaders for Geoseek Greenfield"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

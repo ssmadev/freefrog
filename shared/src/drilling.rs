@@ -1,0 +1,168 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrillingProject {
+    pub id: u64,
+    pub name: String,
+    pub code_prefix: String,
+    pub next_sequence: u32,
+    pub drillholes: Vec<Drillhole>,
+    pub rigs: Vec<Rig>,
+}
+
+impl DrillingProject {
+    pub fn new(id: u64, name: String, code_prefix: String) -> Self {
+        Self {
+            id,
+            name,
+            code_prefix,
+            next_sequence: 1,
+            drillholes: Vec::new(),
+            rigs: Vec::new(),
+        }
+    }
+
+    pub fn generate_drillhole_name(&mut self) -> String {
+        let name = format!("{}-{:03}", self.code_prefix, self.next_sequence);
+        self.next_sequence += 1;
+        name
+    }
+
+    pub fn add_drillhole(&mut self, mut drillhole: Drillhole) -> &Drillhole {
+        if drillhole.name.trim().is_empty() {
+            drillhole.name = self.generate_drillhole_name();
+        }
+        self.drillholes.push(drillhole);
+        self.drillholes.last().unwrap()
+    }
+
+    pub fn remove_drillhole(&mut self, id: u64) -> Option<Drillhole> {
+        if let Some(index) = self.drillholes.iter().position(|d| d.id == id) {
+            Some(self.drillholes.remove(index))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Drillhole {
+    pub id: u64,
+    pub name: String,
+    pub collar: CollarLocation,
+    pub azimuth_deg: f32,
+    pub dip_deg: f32,
+    pub planned_depth: f32,
+    pub status: DrillholeStatus,
+    pub rig_id: Option<u64>,
+    pub crew_ids: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CollarLocation {
+    pub easting: f32,
+    pub northing: f32,
+    pub elevation: f32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DrillholeStatus {
+    Planned,
+    InProgress,
+    Completed,
+    Malfunction,
+}
+
+impl DrillholeStatus {
+    pub const ALL: &'static [DrillholeStatus] = &[
+        DrillholeStatus::Planned,
+        DrillholeStatus::InProgress,
+        DrillholeStatus::Completed,
+        DrillholeStatus::Malfunction,
+    ];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            DrillholeStatus::Planned => "Planned",
+            DrillholeStatus::InProgress => "In Progress",
+            DrillholeStatus::Completed => "Completed",
+            DrillholeStatus::Malfunction => "Malfunction",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Rig {
+    pub id: u64,
+    pub rig_id: String,
+    pub company: String,
+    pub shift_length_hours: ShiftLength,
+    pub shift_plan: ShiftPlan,
+    pub crews: Vec<DrillingCrew>,
+    #[serde(default = "default_true")]
+    pub active: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrillingCrew {
+    pub id: u64,
+    pub name: String,
+    pub slot: ShiftSlot,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ShiftSlot {
+    Day,
+    Swing,
+    Night,
+}
+
+impl ShiftSlot {
+    pub const ALL: &'static [ShiftSlot] = &[ShiftSlot::Day, ShiftSlot::Swing, ShiftSlot::Night];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ShiftSlot::Day => "08:00 – 16:00",
+            ShiftSlot::Swing => "16:00 – 00:00",
+            ShiftSlot::Night => "00:00 – 08:00",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ShiftLength {
+    Hours8,
+    Hours12,
+}
+
+impl ShiftLength {
+    pub const ALL: &'static [ShiftLength] = &[ShiftLength::Hours8, ShiftLength::Hours12];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ShiftLength::Hours8 => "8 hour",
+            ShiftLength::Hours12 => "12 hour",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShiftPlan {
+    pub day: bool,
+    pub swing: bool,
+    pub night: bool,
+}
+
+impl Default for ShiftPlan {
+    fn default() -> Self {
+        Self {
+            day: true,
+            swing: false,
+            night: false,
+        }
+    }
+}
