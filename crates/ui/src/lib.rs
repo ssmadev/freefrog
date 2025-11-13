@@ -567,6 +567,26 @@ impl From<PersistedDrillholeStyle> for DrillholeVisualStyle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DataTableKind {
+    Collar,
+    Survey,
+    Interval,
+    Point,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TableWindowKey {
+    project_id: u64,
+    kind: DataTableKind,
+}
+
+impl TableWindowKey {
+    fn new(project_id: u64, kind: DataTableKind) -> Self {
+        Self { project_id, kind }
+    }
+}
+
 #[derive(Resource)]
 struct DrillholeUiState {
     new_project_name: String,
@@ -578,6 +598,7 @@ struct DrillholeUiState {
     rig_form: RigFormState,
     awaiting_pick: bool,
     style_editor: Option<DrillholeStyleEditor>,
+    open_data_tables: HashSet<TableWindowKey>,
 }
 
 struct DrillholeFormState {
@@ -817,6 +838,7 @@ impl Default for DrillholeUiState {
             rig_form: RigFormState::default(),
             awaiting_pick: false,
             style_editor: None,
+            open_data_tables: HashSet::new(),
         }
     }
 }
@@ -2804,20 +2826,7 @@ fn render_scene_tree(
 
     ui.separator();
     ui.heading("Data Groups");
-    for (label, node_id) in [
-        ("Collars", SceneNodeId::Collars),
-        ("Surveys", SceneNodeId::Surveys),
-        ("Intervals", SceneNodeId::Intervals),
-        ("Points", SceneNodeId::Points),
-    ] {
-        let state = scene_layers.state_mut(node_id);
-        let (changed, _) = scene_item_ui(ui, label, state, || {}, false);
-        if changed {
-            scene_layers.dirty = true;
-        }
-    }
-
-    draw_data_group_tables(ui, drilling);
+    draw_data_group_tables(ui, drilling, drill_ui);
 
     ui.separator();
 
@@ -2928,51 +2937,152 @@ fn drillhole_style_window(
     }
 }
 
-fn draw_data_group_tables(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
-    ui.add_space(10.0);
-    egui::CollapsingHeader::new("Collar table")
-        .default_open(false)
-        .show(ui, |ui| {
-            draw_collar_table(ui, drilling);
-        });
+fn draw_data_group_tables(
+    ui: &mut egui::Ui,
+    drilling: &DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+) {
+    if drilling.projects.is_empty() {
+        ui.add_space(6.0);
+        ui.label("No drilling projects available.");
+        return;
+    }
 
-    egui::CollapsingHeader::new("Survey table")
-        .default_open(false)
-        .show(ui, |ui| {
-            draw_survey_table(ui, drilling);
-        });
+    ui.add_space(4.0);
+    ui.label("Select a drilling project under each table to open its data.");
 
-    egui::CollapsingHeader::new("Interval table")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.label("No interval data yet.");
-        });
+    data_group_section(
+        ui,
+        drilling,
+        ui_state,
+        DataTableKind::Collar,
+        "Collar tables",
+    );
+    data_group_section(
+        ui,
+        drilling,
+        ui_state,
+        DataTableKind::Survey,
+        "Survey tables",
+    );
+    data_group_section(
+        ui,
+        drilling,
+        ui_state,
+        DataTableKind::Interval,
+        "Interval tables",
+    );
+    data_group_section(ui, drilling, ui_state, DataTableKind::Point, "Point tables");
 
-    egui::CollapsingHeader::new("Point table")
-        .default_open(false)
-        .show(ui, |ui| {
-            ui.label("No point data yet.");
-        });
+    render_data_group_windows(ui, drilling, ui_state);
 }
 
-fn draw_collar_table(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
-    let has_drillholes = drilling
-        .projects
-        .iter()
-        .any(|project| !project.drillholes.is_empty());
-    if !has_drillholes {
-        ui.label("No drillholes defined yet.");
+fn data_group_entry(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let response = ui
+        .selectable_label(false, label)
+        .on_hover_text("Open table in a separate window");
+    if response.hovered() {
+        ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn data_group_section(
+    ui: &mut egui::Ui,
+    drilling: &DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+    kind: DataTableKind,
+    title: &str,
+) {
+    ui.add_space(6.0);
+    ui.strong(title);
+    ui.indent(title, |ui| {
+        for project in &drilling.projects {
+            let drillhole_count = project.drillholes.len();
+            let label = match kind {
+                DataTableKind::Collar => {
+                    format!("{} – {} drillholes", project.name, drillhole_count)
+                }
+                DataTableKind::Survey => format!("{} – {} surveys", project.name, drillhole_count),
+                DataTableKind::Interval => format!("{} – intervals", project.name),
+                DataTableKind::Point => format!("{} – points", project.name),
+            };
+            if data_group_entry(ui, &label).clicked() {
+                ui_state
+                    .open_data_tables
+                    .insert(TableWindowKey::new(project.id, kind));
+            }
+        }
+    });
+}
+
+fn render_data_group_windows(
+    ui: &mut egui::Ui,
+    drilling: &DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+) {
+    let ctx = ui.ctx();
+    let open_windows: Vec<TableWindowKey> = ui_state.open_data_tables.iter().copied().collect();
+
+    for key in open_windows {
+        let Some(project) = drilling.projects.iter().find(|p| p.id == key.project_id) else {
+            ui_state.open_data_tables.remove(&key);
+            continue;
+        };
+
+        let mut open = true;
+        let title = format!("{} – {}", project.name, table_kind_title(key.kind));
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_width(table_kind_default_width(key.kind))
+            .show(ctx, |ui| match key.kind {
+                DataTableKind::Collar => draw_collar_table(ui, project),
+                DataTableKind::Survey => draw_survey_table(ui, project),
+                DataTableKind::Interval => {
+                    ui.label("No interval data yet for this project.");
+                }
+                DataTableKind::Point => {
+                    ui.label("No point data yet for this project.");
+                }
+            });
+
+        if !open {
+            ui_state.open_data_tables.remove(&key);
+        }
+    }
+}
+
+fn table_kind_title(kind: DataTableKind) -> &'static str {
+    match kind {
+        DataTableKind::Collar => "Collar Table",
+        DataTableKind::Survey => "Survey Table",
+        DataTableKind::Interval => "Interval Table",
+        DataTableKind::Point => "Point Table",
+    }
+}
+
+fn table_kind_default_width(kind: DataTableKind) -> f32 {
+    match kind {
+        DataTableKind::Collar => 720.0,
+        DataTableKind::Survey => 640.0,
+        DataTableKind::Interval => 480.0,
+        DataTableKind::Point => 480.0,
+    }
+}
+
+fn draw_collar_table(ui: &mut egui::Ui, project: &DrillingProject) {
+    if project.drillholes.is_empty() {
+        ui.label("No drillholes defined yet for this project.");
         return;
     }
 
     egui::ScrollArea::both()
-        .id_source("collar_table_scroll")
+        .id_source(format!("collar_table_scroll_{}", project.id))
         .show(ui, |ui| {
-            egui::Grid::new("collar_table_grid")
+            egui::Grid::new(format!("collar_table_grid_{}", project.id))
                 .striped(true)
                 .min_col_width(90.0)
                 .show(ui, |ui| {
-                    ui.strong("Project");
                     ui.strong("Hole ID");
                     ui.strong("Azimuth (°)");
                     ui.strong("Dip (°)");
@@ -2984,44 +3094,36 @@ fn draw_collar_table(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
                     ui.strong("Status");
                     ui.end_row();
 
-                    for project in &drilling.projects {
-                        for drillhole in &project.drillholes {
-                            let collar = &drillhole.collar;
-                            ui.label(&project.name);
-                            ui.label(drillhole.name.clone());
-                            ui.label(format!("{:.1}", drillhole.azimuth_deg));
-                            ui.label(format!("{:.1}", drillhole.dip_deg));
-                            ui.label(format!("{:.2}", collar.easting));
-                            ui.label(format!("{:.2}", collar.northing));
-                            ui.label(format!("{:.2}", collar.elevation));
-                            ui.label(format!("{:.2}", drillhole.planned_depth));
-                            ui.label(rig_display_name(project, drillhole.rig_id));
-                            ui.label(drillhole.status.label());
-                            ui.end_row();
-                        }
+                    for drillhole in &project.drillholes {
+                        let collar = &drillhole.collar;
+                        ui.label(drillhole.name.clone());
+                        ui.label(format!("{:.1}", drillhole.azimuth_deg));
+                        ui.label(format!("{:.1}", drillhole.dip_deg));
+                        ui.label(format!("{:.2}", collar.easting));
+                        ui.label(format!("{:.2}", collar.northing));
+                        ui.label(format!("{:.2}", collar.elevation));
+                        ui.label(format!("{:.2}", drillhole.planned_depth));
+                        ui.label(rig_display_name(project, drillhole.rig_id));
+                        ui.label(drillhole.status.label());
+                        ui.end_row();
                     }
                 });
         });
 }
 
-fn draw_survey_table(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
-    let has_drillholes = drilling
-        .projects
-        .iter()
-        .any(|project| !project.drillholes.is_empty());
-    if !has_drillholes {
-        ui.label("No surveys available yet.");
+fn draw_survey_table(ui: &mut egui::Ui, project: &DrillingProject) {
+    if project.drillholes.is_empty() {
+        ui.label("No surveys available yet for this project.");
         return;
     }
 
     egui::ScrollArea::both()
-        .id_source("survey_table_scroll")
+        .id_source(format!("survey_table_scroll_{}", project.id))
         .show(ui, |ui| {
-            egui::Grid::new("survey_table_grid")
+            egui::Grid::new(format!("survey_table_grid_{}", project.id))
                 .striped(true)
                 .min_col_width(90.0)
                 .show(ui, |ui| {
-                    ui.strong("Project");
                     ui.strong("Hole ID");
                     ui.strong("From (m)");
                     ui.strong("To (m)");
@@ -3029,17 +3131,14 @@ fn draw_survey_table(ui: &mut egui::Ui, drilling: &DrillingWorkspace) {
                     ui.strong("Dip (°)");
                     ui.end_row();
 
-                    for project in &drilling.projects {
-                        for drillhole in &project.drillholes {
-                            let depth = drillhole.planned_depth.max(0.0);
-                            ui.label(&project.name);
-                            ui.label(drillhole.name.clone());
-                            ui.label("0.0");
-                            ui.label(format!("{:.2}", depth));
-                            ui.label(format!("{:.1}", drillhole.azimuth_deg));
-                            ui.label(format!("{:.1}", drillhole.dip_deg));
-                            ui.end_row();
-                        }
+                    for drillhole in &project.drillholes {
+                        let depth = drillhole.planned_depth.max(0.0);
+                        ui.label(drillhole.name.clone());
+                        ui.label("0.0");
+                        ui.label(format!("{:.2}", depth));
+                        ui.label(format!("{:.1}", drillhole.azimuth_deg));
+                        ui.label(format!("{:.1}", drillhole.dip_deg));
+                        ui.end_row();
                     }
                 });
         });
