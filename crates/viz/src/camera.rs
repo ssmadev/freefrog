@@ -226,16 +226,16 @@ fn camera_controller_system(
 
         let middle_held = mouse_buttons.pressed(MouseButton::Middle);
         if middle_held && mouse_delta.length_squared() > 0.0 {
+            // Adjust pan sensitivity based on distance - closer = less sensitive
+            // This prevents overshooting when zoomed in on large topography
+            let distance_factor = (controller.distance / 100.0).clamp(0.1, 2.0);
+            let pan_speed = controller.distance.max(1.0) * 0.001 * mouse_settings.pan_sensitivity * distance_factor;
             let right = (transform.right().normalize_or_zero())
                 * -mouse_delta.x
-                * controller.distance.max(1.0)
-                * 0.001
-                * mouse_settings.pan_sensitivity;
+                * pan_speed;
             let up = transform.up().normalize_or_zero()
                 * mouse_delta.y
-                * controller.distance.max(1.0)
-                * 0.001
-                * mouse_settings.pan_sensitivity;
+                * pan_speed;
             controller.target_focus += right + up;
         }
 

@@ -3358,7 +3358,8 @@ fn setup_coords_window(
         .open(&mut open)
         .collapsible(true)
         .resizable(true)
-        .default_size(egui::vec2(600.0, 800.0))
+        .default_size(egui::vec2(900.0, 600.0))
+        .vscroll(true)
         .show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.heading("Rig Setup Coordinates");
@@ -3376,14 +3377,30 @@ fn setup_coords_window(
             // Draw diagram
             let painter = ui.painter();
             let center = rect.center();
-            let scale = 150.0; // Scale factor for visualization
             
             // Draw rig outline (rectangle) - calculate 4th corner (rear-left)
             let d_e = center_e - (length * 0.5) * sin_az - (width * 0.5) * cos_az;
             let d_n = center_n - (length * 0.5) * cos_az + (width * 0.5) * sin_az;
             
-            // Scale coordinates relative to center for visualization
-            let scale_factor = 0.1; // Adjust scale to fit in diagram
+            // Calculate bounding box of rig corners
+            let corners_e = [a_e, b_e, c_e, d_e];
+            let corners_n = [a_n, b_n, c_n, d_n];
+            let min_e = corners_e.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+            let max_e = corners_e.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            let min_n = corners_n.iter().fold(f32::INFINITY, |a, &b| a.min(b));
+            let max_n = corners_n.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b));
+            
+            let rig_width_e = max_e - min_e;
+            let rig_width_n = max_n - min_n;
+            let rig_size = rig_width_e.max(rig_width_n);
+            
+            // Scale to fit in diagram with padding (use 80% of available space)
+            let available_size = diagram_size.x.min(diagram_size.y) * 0.8;
+            let scale_factor = if rig_size > 0.0 {
+                available_size / rig_size
+            } else {
+                1.0
+            };
             let rig_corners = [
                 egui::pos2(center.x + (a_e - center_e) * scale_factor, center.y + (a_n - center_n) * scale_factor),
                 egui::pos2(center.x + (b_e - center_e) * scale_factor, center.y + (b_n - center_n) * scale_factor),
@@ -3397,8 +3414,7 @@ fn setup_coords_window(
             painter.line_segment([rig_corners[2], rig_corners[3]], egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 150, 255)));
             painter.line_segment([rig_corners[3], rig_corners[0]], egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 150, 255)));
             
-            // Draw stake points
-            let scale_factor = 0.1;
+            // Draw stake points (using same scale_factor calculated above)
             let stake_a_pos = egui::pos2(center.x + (a_e - center_e) * scale_factor, center.y + (a_n - center_n) * scale_factor);
             let stake_b_pos = egui::pos2(center.x + (b_e - center_e) * scale_factor, center.y + (b_n - center_n) * scale_factor);
             let stake_c_pos = egui::pos2(center.x + (c_e - center_e) * scale_factor, center.y + (c_n - center_n) * scale_factor);
@@ -5691,11 +5707,27 @@ fn spawn_drillhole_instance(
     style: &DrillholeVisualStyle,
     rig: Option<&Rig>,
 ) -> (DrillholeRenderInstance, Vec3) {
-    let start = Vec3::new(
+    // Calculate drillhole start position
+    // If rig is present, start trace from rig front (not center)
+    let collar_pos = Vec3::new(
         drillhole.collar.easting,
         drillhole.collar.elevation,
         drillhole.collar.northing,
     );
+    let start = if let Some(rig) = rig {
+        if let (Some(rig_length), Some(_rig_width), Some(_rig_height)) = (rig.length, rig.width, rig.height) {
+            // Start trace from rig front edge (in azimuth direction)
+            let azimuth_rad = drillhole.azimuth_deg.to_radians();
+            let horizontal_dir = Vec3::new(azimuth_rad.sin(), 0.0, azimuth_rad.cos());
+            // Move start point to rig front (half rig length forward in azimuth direction)
+            collar_pos + horizontal_dir * (rig_length * 0.5)
+        } else {
+            collar_pos
+        }
+    } else {
+        collar_pos
+    };
+    
     let direction_raw = drillhole_direction(drillhole.azimuth_deg, drillhole.dip_deg);
     let direction = if direction_raw.length_squared() > f32::EPSILON {
         direction_raw.normalize()
@@ -5823,7 +5855,13 @@ fn spawn_drillhole_instance(
             // Rig length is along azimuth direction, width is perpendicular
             // Rotation: Y-axis rotation by -azimuth (negative because Bevy uses right-handed)
             let rig_rotation = Quat::from_rotation_y(-azimuth_rad);
-            let rig_center = start + Vec3::Y * (height * 0.5);
+            // Rig center is at collar position (not at trace start)
+            let collar_pos = Vec3::new(
+                drillhole.collar.easting,
+                drillhole.collar.elevation,
+                drillhole.collar.northing,
+            );
+            let rig_center = collar_pos + Vec3::Y * (height * 0.5);
             
             // Rig body: length is along azimuth (Z-axis in local space), width is perpendicular (X-axis)
             // Cuboid dimensions: (width, height, length) = (X, Y, Z)
@@ -5846,7 +5884,7 @@ fn spawn_drillhole_instance(
             
             // Rig mast (cylinder) - follows drillhole direction, stops at trace line
             let mast_radius = 0.15; // 15cm mast radius
-            let mast_start = start + Vec3::Y * height; // Start at top of rig
+            let mast_start = collar_pos + Vec3::Y * height; // Start at top of rig
             let mast_length = drillhole.planned_depth; // Mast follows drillhole to its end
             let mast_end = start + direction * mast_length;
             let mast_mid = (mast_start + mast_end) * 0.5;
@@ -5895,8 +5933,13 @@ fn spawn_drillhole_instance(
     // Create boundary line components for animated visualization
     let (site_boundary, mud_pit_boundary) = if let Some(rig) = rig {
         let site_boundary_comp = if let Some(site_size) = rig.drill_site_size {
+            let collar_pos = Vec3::new(
+                drillhole.collar.easting,
+                drillhole.collar.elevation,
+                drillhole.collar.northing,
+            );
             Some(SiteBoundaryLines {
-                center: start,
+                center: collar_pos,
                 size: site_size,
                 azimuth_deg: drillhole.azimuth_deg,
             })
@@ -5905,8 +5948,13 @@ fn spawn_drillhole_instance(
         };
         
         let mud_pit_boundary_comp = if let (Some((pit_length, pit_width)), Some(pit_distance)) = (rig.mud_pit_size, rig.mud_pit_distance) {
+            let collar_pos = Vec3::new(
+                drillhole.collar.easting,
+                drillhole.collar.elevation,
+                drillhole.collar.northing,
+            );
             Some(MudPitBoundaryLines {
-                center: start,
+                center: collar_pos,
                 length: pit_length,
                 width: pit_width,
                 distance: pit_distance,
