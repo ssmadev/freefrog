@@ -53,8 +53,9 @@ use freefrog_io::project::{
     create_project, create_project_checkpoint, load_project, BoundingBox, Project,
 };
 use freefrog_io::remove_topography;
-use freefrog_io::terrain::generate_topography;
+use freefrog_io::terrain::{generate_satellite_imagery, generate_topography};
 use freefrog_io::TopographyData;
+use image;
 use freefrog_viz::{
     spawn_topography, CameraController, GridSettings, MainCamera, MouseControlSettings,
     OrbitCameraTarget, SunLightSettings,
@@ -309,6 +310,7 @@ type WorkspaceLogoTexture = LogoTexture;
 enum SceneNodeId {
     LicenceBoundary,
     Topography,
+    SatelliteImagery,
     Drillholes,
     Collars,
     Surveys,
@@ -320,11 +322,24 @@ enum SceneNodeId {
 struct SceneLayerState {
     visible: bool,
     color: Color,
+    use_color_gradient: bool, // For topography: enable height-based color gradient
 }
 
 impl SceneLayerState {
     fn new(visible: bool, color: Color) -> Self {
-        Self { visible, color }
+        Self { 
+            visible, 
+            color,
+            use_color_gradient: true, // Default to true for topography
+        }
+    }
+    
+    fn new_with_gradient(visible: bool, color: Color, use_color_gradient: bool) -> Self {
+        Self { 
+            visible, 
+            color,
+            use_color_gradient,
+        }
     }
 }
 
@@ -332,6 +347,7 @@ impl SceneLayerState {
 struct SceneLayers {
     nodes: HashMap<SceneNodeId, SceneLayerState>,
     dirty: bool,
+    needs_remesh: bool, // True when topography mesh needs to be rebuilt (color gradient or texture change)
 }
 
 #[derive(Clone, Copy)]
@@ -872,7 +888,11 @@ impl Default for SceneLayers {
         );
         nodes.insert(
             SceneNodeId::Topography,
-            SceneLayerState::new(true, Color::srgba(1.0, 1.0, 1.0, 1.0)),
+            SceneLayerState::new_with_gradient(true, Color::srgba(1.0, 1.0, 1.0, 1.0), true),
+        );
+        nodes.insert(
+            SceneNodeId::SatelliteImagery,
+            SceneLayerState::new(true, Color::WHITE),
         );
         nodes.insert(
             SceneNodeId::Drillholes,
@@ -898,6 +918,7 @@ impl Default for SceneLayers {
         Self {
             nodes,
             dirty: false,
+            needs_remesh: false,
         }
     }
 }
@@ -997,6 +1018,11 @@ struct GenerateTopographyRequest {
 }
 
 #[derive(Event)]
+struct GenerateSatelliteImageryRequest {
+    project_root: PathBuf,
+}
+
+#[derive(Event)]
 struct SaveCheckpointRequest {
     project_root: PathBuf,
     label: Option<String>,
@@ -1038,6 +1064,7 @@ impl Plugin for GeoseekUiPlugin {
             .add_event::<ZoomToNodeRequest>()
             .add_event::<DeleteSceneNodeRequest>()
             .add_event::<GenerateTopographyRequest>()
+            .add_event::<GenerateSatelliteImageryRequest>()
             .add_event::<SaveCheckpointRequest>()
             .add_systems(OnEnter(UiState::Splash), reset_splash_timer)
             .add_systems(
@@ -1062,6 +1089,7 @@ impl Plugin for GeoseekUiPlugin {
                 (
                     handle_delete_scene_node,
                     handle_generate_topography,
+                    handle_generate_satellite_imagery,
                     handle_save_checkpoint,
                     sync_workspace_scene,
                     update_drillhole_scene,
@@ -1392,12 +1420,12 @@ fn new_project_dialog(
             }
 
             ui.add_space(12.0);
-            ui.label("Licence Polygon (GeoPackage, CSV or GeoJSON)");
+            ui.label("Licence Polygon (GeoPackage)");
             ui.horizontal(|ui| {
                 ui.label(wizard.license_display());
                 if ui.button("Select File...").clicked() {
                     let mut dialog = rfd::FileDialog::new();
-                    dialog = dialog.add_filter("Licence Polygon", &["gpkg", "csv", "geojson", "json"]);
+                    dialog = dialog.add_filter("Licence Polygon", &["gpkg"]);
                     if let Some(path) = dialog.pick_file() {
                         wizard.license_path = Some(path);
                         wizard.error = None;
@@ -1406,7 +1434,7 @@ fn new_project_dialog(
             });
 
             ui.label(
-                egui::RichText::new("All coordinates must be metres in UTM grid (Easting, Northing, Elevation).")
+                egui::RichText::new("Only GeoPackage (GPKG) format is supported. Coordinates will be automatically detected from the file.")
                     .color(ui.visuals().weak_text_color()),
             );
 
@@ -1690,6 +1718,55 @@ fn handle_generate_topography(
     session.generating_topography = false;
 }
 
+fn handle_generate_satellite_imagery(
+    mut events: EventReader<GenerateSatelliteImageryRequest>,
+    mut session: ResMut<ProjectSession>,
+    mut scene_state: Option<ResMut<WorkspaceSceneState>>,
+) {
+    let mut last_request = None;
+    for event in events.read() {
+        last_request = Some(event.project_root.clone());
+    }
+
+    let Some(project_root) = last_request else {
+        return;
+    };
+
+    let Some(project) = session.current.clone() else {
+        session.push_log("Cannot generate satellite imagery: no project is loaded.");
+        return;
+    };
+
+    if project.root != project_root {
+        session.push_log("Satellite imagery request ignored: project has changed.");
+        return;
+    }
+
+    session.status = Some("Generating satellite imagery…".into());
+    session.push_log("Toolbox: Generating satellite imagery overlay…");
+
+    let result = generate_satellite_imagery(&project.root, &project.metadata.license)
+        .and_then(|_| load_project(&project.root));
+
+    match result {
+        Ok(updated) => {
+            session.push_log("Satellite imagery generation finished.");
+            session.status = Some("Satellite imagery ready.".into());
+            session.current = Some(updated);
+            if let Some(ref mut state) = scene_state {
+                state.project_root = None; // Force scene refresh
+                state.cached_texture = None; // Clear texture cache to reload new imagery
+                state.cached_texture_path = None;
+            }
+        }
+        Err(err) => {
+            let message = human_error(err);
+            session.push_log(format!("Satellite imagery generation failed: {message}"));
+            session.status = Some(format!("Satellite imagery generation failed: {message}"));
+        }
+    }
+}
+
 fn handle_delete_scene_node(
     mut commands: Commands,
     mut events: EventReader<DeleteSceneNodeRequest>,
@@ -1794,6 +1871,7 @@ fn workspace_ui(
         EventWriter<ZoomToNodeRequest>,
         EventWriter<DeleteSceneNodeRequest>,
         EventWriter<GenerateTopographyRequest>,
+        EventWriter<GenerateSatelliteImageryRequest>,
         EventWriter<SaveCheckpointRequest>,
     )>,
     mut scene_layers: ResMut<SceneLayers>,
@@ -1847,7 +1925,7 @@ fn workspace_ui(
                         } else {
                             session.status = Some("Saving checkpoint…".into());
                             session.push_log("Save menu: Saving project checkpoint…");
-                            events.p4().send(SaveCheckpointRequest {
+                            events.p5().send(SaveCheckpointRequest {
                                 project_root,
                                 label: None,
                             });
@@ -2075,6 +2153,41 @@ fn workspace_ui(
                                         "No topography mesh has been generated yet for this project.",
                                     )
                                     .italics(),
+                                );
+                            }
+                        });
+
+                    ui.add_space(12.0);
+                    egui::CollapsingHeader::new("Satellite Imagery")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let imagery_exists = project.root.join("topography").join("satellite_imagery.png").exists();
+                            let button_label = if imagery_exists {
+                                "Regenerate Satellite Imagery"
+                            } else {
+                                "Generate Satellite Imagery"
+                            };
+                            let button = ui.add_enabled(
+                                !session.generating_topography,
+                                egui::Button::new(button_label)
+                                    .min_size(egui::vec2(ui.available_width(), 40.0)),
+                            );
+                            if button.clicked() {
+                                events.p4().send(GenerateSatelliteImageryRequest {
+                                    project_root: project.root.clone(),
+                                });
+                                session.status =
+                                    Some("Preparing satellite imagery generation…".into());
+                            }
+
+                            ui.add_space(8.0);
+                            ui.label("Satellite imagery downloads aerial/satellite image tiles and overlays them on the topography mesh. Requires an internet connection.");
+                            
+                            if imagery_exists {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new("Satellite imagery is available and will be displayed on the topography.")
+                                        .color(ui.visuals().strong_text_color()),
                                 );
                             }
                         });
@@ -2414,6 +2527,8 @@ struct WorkspaceSceneState {
     loaded_drill_projects: HashSet<u64>,
     drillhole_positions: HashMap<u64, Vec3>,
     preview: Option<DrillholePreviewRender>,
+    cached_texture: Option<Handle<Image>>, // Cache satellite imagery texture
+    cached_texture_path: Option<PathBuf>, // Track which file is cached
 }
 
 struct DrillProjectRender {
@@ -2472,7 +2587,8 @@ fn sync_workspace_scene(
     mut scene_state: ResMut<WorkspaceSceneState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    scene_layers: Res<SceneLayers>,
+    mut images: ResMut<Assets<Image>>,
+    mut scene_layers: ResMut<SceneLayers>,
     roots: Query<Entity, With<WorkspaceSceneRoot>>,
     mut grid_settings: ResMut<GridSettings>,
 ) {
@@ -2483,18 +2599,42 @@ fn sync_workspace_scene(
         }
         scene_state.materials.clear();
         scene_state.project_root = None;
+        scene_state.cached_texture = None;
+        scene_state.cached_texture_path = None;
+        scene_layers.needs_remesh = false;
         grid_settings.enabled = false;
         return;
     };
 
-    if scene_state.project_root.as_ref() == Some(&project.root) {
+    // Check if we need to remesh topography
+    let should_remesh = scene_layers.needs_remesh;
+    let project_changed = scene_state.project_root.as_ref().map(|p| p != &project.root).unwrap_or(true);
+    
+    // Early return if nothing changed and we don't need to remesh
+    // BUT: We still need to set up the scene (outline, grid, camera) on first load
+    let is_first_load = scene_state.project_root.is_none();
+    if !project_changed && !should_remesh && !is_first_load {
         return;
     }
-
-    for (_, entity) in scene_state.entities.drain() {
-        commands.entity(entity).despawn_recursive();
+    
+    if should_remesh {
+        // Remove existing topography entity to force remesh
+        if let Some(entity) = scene_state.entities.remove(&SceneNodeId::Topography) {
+            commands.entity(entity).despawn_recursive();
+        }
+        scene_state.materials.remove(&SceneNodeId::Topography);
+        scene_layers.needs_remesh = false;
     }
-    scene_state.materials.clear();
+
+    if project_changed && !should_remesh {
+        for (_, entity) in scene_state.entities.drain() {
+            commands.entity(entity).despawn_recursive();
+        }
+        scene_state.materials.clear();
+        // Clear texture cache on project change
+        scene_state.cached_texture = None;
+        scene_state.cached_texture_path = None;
+    }
 
     let Some(root_entity) = roots.iter().next() else {
         return;
@@ -2542,17 +2682,95 @@ fn sync_workspace_scene(
             points: outline_points,
         });
 
-        if let Some((mut transform, mut controller)) = controller_query.iter_mut().next() {
-            align_camera_to_bounds(
-                &mut transform,
-                &mut controller,
-                &project.metadata.license.bounds,
-            );
+        // Only align camera on project change or first load, not every frame
+        if project_changed || is_first_load {
+            if let Some((mut transform, mut controller)) = controller_query.iter_mut().next() {
+                align_camera_to_bounds(
+                    &mut transform,
+                    &mut controller,
+                    &project.metadata.license.bounds,
+                );
+            }
         }
     }
 
     if let Some(topography) = project.data.topography.as_ref() {
         let topography_state = scene_layers.state(SceneNodeId::Topography);
+        
+        // Try to load satellite imagery texture if it exists (with caching)
+        let texture_handle = {
+            let imagery_path = project.root.join("topography").join("satellite_imagery.png");
+            
+            // Check if we already have this texture cached
+            if let Some(ref cached_path) = scene_state.cached_texture_path {
+                if cached_path == &imagery_path && scene_state.cached_texture.is_some() {
+                    // Use cached texture
+                    scene_state.cached_texture.clone()
+                } else {
+                    // Path changed, need to reload
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        
+        // Load texture only if not cached and file exists
+        let texture_handle = if texture_handle.is_none() {
+            let imagery_path = project.root.join("topography").join("satellite_imagery.png");
+            if imagery_path.exists() {
+                // Manually load the image file
+                match std::fs::read(&imagery_path) {
+                    Ok(bytes) => {
+                        match image::load_from_memory(&bytes) {
+                            Ok(img) => {
+                                let rgba = img.to_rgba8();
+                                let size = bevy::render::render_resource::Extent3d {
+                                    width: rgba.width(),
+                                    height: rgba.height(),
+                                    depth_or_array_layers: 1,
+                                };
+                                let image = bevy::prelude::Image::new(
+                                    size,
+                                    bevy::render::render_resource::TextureDimension::D2,
+                                    rgba.into_raw(),
+                                    bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+                                    bevy::render::render_asset::RenderAssetUsages::RENDER_WORLD,
+                                );
+                                let handle = images.add(image);
+                                // Cache the texture
+                                scene_state.cached_texture = Some(handle.clone());
+                                scene_state.cached_texture_path = Some(imagery_path);
+                                Some(handle)
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to decode satellite imagery: {}", e);
+                                None
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("Failed to read satellite imagery file: {}", e);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            texture_handle
+        };
+        
+        let use_color_gradient = topography_state.use_color_gradient;
+        let satellite_visible = scene_layers.visible(SceneNodeId::SatelliteImagery);
+        
+        // Only use texture if satellite imagery is visible, otherwise use color gradient
+        let final_texture_handle = if satellite_visible {
+            texture_handle
+        } else {
+            None
+        };
+        
         if let Some((entity, material)) = spawn_topography(
             &mut commands,
             root_entity,
@@ -2561,6 +2779,8 @@ fn sync_workspace_scene(
             topography,
             topography_state.color,
             topography_state.visible,
+            final_texture_handle,
+            use_color_gradient,
         ) {
             scene_state.entities.insert(SceneNodeId::Topography, entity);
             scene_state
@@ -2691,6 +2911,44 @@ fn render_scene_tree(
         };
         if deleted {
             delete_topography = true;
+        }
+        
+        // Add color gradient toggle for topography
+        ui.indent("topography_gradient", |ui| {
+            let state = scene_layers.state_mut(SceneNodeId::Topography);
+            let mut use_gradient = state.use_color_gradient;
+            if ui.checkbox(&mut use_gradient, "Show color gradient").changed() {
+                state.use_color_gradient = use_gradient;
+                scene_layers.dirty = true;
+                scene_layers.needs_remesh = true;
+            }
+        });
+        
+        // Add Satellite Imagery toggle
+        let imagery_exists = project.root.join("topography").join("satellite_imagery.png").exists();
+        if imagery_exists {
+            let (_was_visible, changed, visibility_changed) = {
+                let state = scene_layers.state_mut(SceneNodeId::SatelliteImagery);
+                let was_visible = state.visible;
+                let (changed, _) = scene_item_ui(
+                    ui,
+                    "Satellite Imagery",
+                    state,
+                    || {}, // No zoom for satellite imagery
+                    false,
+                );
+                let visibility_changed = was_visible != state.visible;
+                (was_visible, changed, visibility_changed)
+            };
+            if changed {
+                scene_layers.dirty = true;
+                // If visibility changed, we need to remesh topography
+                if visibility_changed {
+                    scene_layers.needs_remesh = true;
+                }
+            }
+        } else {
+            ui.add_enabled(false, egui::Label::new("Satellite Imagery (not generated)"));
         }
     } else {
         ui.add_enabled(false, egui::Label::new("Topography (not generated)"));

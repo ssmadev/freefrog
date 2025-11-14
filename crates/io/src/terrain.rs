@@ -1,5 +1,6 @@
 use crate::project::LicenseAreaMetadata;
 use geo::{Contains, LineString, Polygon};
+use image::RgbaImage;
 use proj::Coord;
 use reqwest::blocking::{Client, Response};
 use reqwest::cookie::Jar;
@@ -130,6 +131,174 @@ pub fn remove_topography(project_root: &Path) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+pub fn generate_satellite_imagery(project_root: &Path, license: &LicenseAreaMetadata) -> Result<()> {
+    use image::Rgba;
+    
+    push_progress_log("Preparing satellite imagery generation…");
+
+    let transformer = CoordinateTransformer::detect(&license.outline, license.epsg)?;
+    let outline_wgs84 = transformer.outline_to_wgs84(&license.outline)?;
+    let (_, latlon_bounds) = compute_tile_bounds(&outline_wgs84)?;
+
+    push_progress_log(format!(
+        "Requesting satellite imagery covering {:.4}°–{:.4}° N and {:.4}°–{:.4}° E",
+        latlon_bounds.min_lat, latlon_bounds.max_lat, latlon_bounds.min_lon, latlon_bounds.max_lon
+    ));
+
+    // Use zoom level 15 for good quality (adjustable)
+    let zoom = 15;
+    
+    // Calculate tile bounds for XYZ tiles
+    let (min_tile_x, max_tile_x, min_tile_y, max_tile_y) = 
+        latlon_to_tile_bounds(latlon_bounds.min_lat, latlon_bounds.max_lat, 
+                             latlon_bounds.min_lon, latlon_bounds.max_lon, zoom);
+    
+    let num_tiles_x = (max_tile_x - min_tile_x + 1) as usize;
+    let num_tiles_y = (max_tile_y - min_tile_y + 1) as usize;
+    let num_tiles = num_tiles_x * num_tiles_y;
+    
+    // Safety check: limit tile count to prevent memory issues
+    const MAX_TILES: usize = 1000; // Limit to ~16MB at 256x256 tiles
+    if num_tiles > MAX_TILES {
+        return Err(FreeFrogError::Other(format!(
+            "Area too large for satellite imagery: {} tiles required (max: {}). Try a smaller area or lower zoom level.",
+            num_tiles, MAX_TILES
+        )));
+    }
+    
+    push_progress_log(format!("Downloading {} satellite image tiles ({} × {})…", num_tiles, num_tiles_x, num_tiles_y));
+
+    // Download tiles
+    let client = Client::builder()
+        .redirect(Policy::limited(5))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| FreeFrogError::Other(format!("Failed to create HTTP client: {e}")))?;
+
+    let tile_size: i32 = 256; // Standard tile size
+    let output_width = (num_tiles_x * tile_size as usize) as u32;
+    let output_height = (num_tiles_y * tile_size as usize) as u32;
+    
+    push_progress_log(format!("Creating composite image: {} × {} pixels", output_width, output_height));
+    
+    let mut composite = RgbaImage::new(output_width, output_height);
+
+    let mut downloaded = 0;
+    for tile_y in min_tile_y..=max_tile_y {
+        for tile_x in min_tile_x..=max_tile_x {
+            // Esri World Imagery (note: check usage terms)
+            let url = format!(
+                "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{}/{}/{}",
+                zoom, tile_y, tile_x
+            );
+
+            match download_tile(&client, &url) {
+                Ok(tile_image) => {
+                    let x_offset = ((tile_x - min_tile_x) * tile_size) as u32;
+                    let y_offset = ((tile_y - min_tile_y) * tile_size) as u32;
+                    
+                    // Copy tile into composite
+                    for y in 0..tile_size {
+                        for x in 0..tile_size {
+                            if let Some(pixel) = tile_image.get_pixel_checked(x as u32, y as u32) {
+                                composite.put_pixel(x_offset + x as u32, y_offset + y as u32, *pixel);
+                            }
+                        }
+                    }
+                    downloaded += 1;
+                    if downloaded % 10 == 0 {
+                        push_progress_log(format!("Downloaded {}/{} tiles…", downloaded, num_tiles));
+                    }
+                }
+                Err(e) => {
+                    push_progress_log(format!("Warning: Failed to download tile ({}, {}): {}", tile_x, tile_y, e));
+                    // Fill with transparent/black on error
+                    for y in 0..tile_size {
+                        for x in 0..tile_size {
+                            let x_pos = ((tile_x - min_tile_x) * tile_size + x) as u32;
+                            let y_pos = ((tile_y - min_tile_y) * tile_size + y) as u32;
+                            if x_pos < output_width && y_pos < output_height {
+                                composite.put_pixel(x_pos, y_pos, Rgba([0, 0, 0, 255]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    push_progress_log(format!("Downloaded {} tiles, stitching image…", downloaded));
+
+    // Save the composite image
+    let imagery_dir = project_root.join("topography");
+    fs::create_dir_all(&imagery_dir)?;
+    let imagery_path = imagery_dir.join("satellite_imagery.png");
+    
+    composite.save(&imagery_path)
+        .map_err(|e| FreeFrogError::Other(format!("Failed to save satellite imagery: {e}")))?;
+
+    push_progress_log(format!(
+        "Satellite imagery ready ({} × {} pixels)",
+        output_width, output_height
+    ));
+
+    Ok(())
+}
+
+fn download_tile(client: &Client, url: &str) -> Result<RgbaImage> {
+    let response = client
+        .get(url)
+        .send()
+        .map_err(|e| FreeFrogError::Other(format!("HTTP request failed: {e}")))?;
+
+    if !response.status().is_success() {
+        return Err(FreeFrogError::Other(format!(
+            "HTTP error: {}",
+            response.status()
+        )));
+    }
+
+    let bytes = response
+        .bytes()
+        .map_err(|e| FreeFrogError::Other(format!("Failed to read response: {e}")))?;
+
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| FreeFrogError::Other(format!("Failed to decode image: {e}")))?;
+
+    Ok(img.to_rgba8())
+}
+
+fn latlon_to_tile_bounds(min_lat: f64, max_lat: f64, min_lon: f64, max_lon: f64, zoom: u8) -> (i32, i32, i32, i32) {
+    fn deg2num(lat_deg: f64, lon_deg: f64, zoom: u8) -> (i32, i32) {
+        let lat_rad = lat_deg.to_radians();
+        let n = 2.0_f64.powi(zoom as i32);
+        let x = ((lon_deg + 180.0) / 360.0 * n).floor() as i32;
+        // Mercator projection: y = floor((1 - ln(tan(lat) + sec(lat)) / π) / 2 * n)
+        // where sec(lat) = 1/cos(lat)
+        let tan_lat = lat_rad.tan();
+        let sec_lat = 1.0 / lat_rad.cos();
+        let y = ((1.0 - (tan_lat + sec_lat).ln() / std::f64::consts::PI) / 2.0 * n).floor() as i32;
+        (x, y)
+    }
+
+    // Get tile coordinates for all corners
+    let (min_x_raw, min_y_top) = deg2num(max_lat, min_lon, zoom); // Top-left: max_lat, min_lon
+    let (max_x_raw, max_y_bottom) = deg2num(min_lat, max_lon, zoom); // Bottom-right: min_lat, max_lon
+    
+    // In tile coordinates, y increases downward, so min_y is actually the top (smaller y value)
+    let min_y_raw = min_y_top.min(max_y_bottom);
+    let max_y_raw = min_y_top.max(max_y_bottom);
+    
+    // Clamp to valid tile range for zoom level
+    let max_tile = 2i32.pow(zoom as u32) - 1;
+    let min_x = min_x_raw.max(0).min(max_tile);
+    let max_x = max_x_raw.max(0).min(max_tile);
+    let min_y = min_y_raw.max(0).min(max_tile);
+    let max_y = max_y_raw.max(0).min(max_tile);
+    
+    (min_x, max_x, min_y, max_y)
 }
 
 fn polygon_from_outline(outline: &[[f64; 3]]) -> Result<Polygon<f64>> {

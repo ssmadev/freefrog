@@ -12,12 +12,15 @@ pub fn spawn_topography(
     topography: &TopographyData,
     color: Color,
     visible: bool,
+    texture_handle: Option<Handle<Image>>,
+    use_color_gradient: bool,
 ) -> Option<(Entity, Handle<StandardMaterial>)> {
-    let mesh = build_mesh(topography);
+    let mesh = build_mesh(topography, use_color_gradient);
     let mesh_handle = meshes.add(mesh);
 
     let mut material = StandardMaterial {
         base_color: color,
+        base_color_texture: texture_handle,
         alpha_mode: {
             let alpha = color.to_srgba().alpha;
             if alpha < 0.999 {
@@ -64,7 +67,7 @@ pub fn spawn_topography(
     spawned.map(|entity| (entity, material_handle))
 }
 
-fn build_mesh(topography: &TopographyData) -> Mesh {
+fn build_mesh(topography: &TopographyData, use_color_gradient: bool) -> Mesh {
     let width = topography.grid_size[0];
     let height = topography.grid_size[1];
     let resolution = topography.resolution;
@@ -97,13 +100,19 @@ fn build_mesh(topography: &TopographyData) -> Mesh {
                 x as f32 / (width as f32 - 1.0),
                 y as f32 / (height as f32 - 1.0),
             ]);
-            let absolute_height = if height_value.is_finite() {
-                topography.origin[1] as f32 + height_value
+            let color = if use_color_gradient {
+                let absolute_height = if height_value.is_finite() {
+                    topography.origin[1] as f32 + height_value
+                } else {
+                    topography.origin[1] as f32
+                };
+                let t = ((absolute_height - min_height) / span).clamp(0.0, 1.0);
+                gradient_color(t)
             } else {
-                topography.origin[1] as f32
+                // White color when gradient is disabled
+                [1.0, 1.0, 1.0, 1.0]
             };
-            let t = ((absolute_height - min_height) / span).clamp(0.0, 1.0);
-            colors.push(gradient_color(t));
+            colors.push(color);
         }
     }
 

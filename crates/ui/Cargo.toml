@@ -18,3 +18,4 @@ freefrog_io = { path = "../io" }
 freefrog_viz = { path = "../viz" }
 freefrog_geodata = { path = "../geodata" }
 webbrowser = { workspace = true }
+image = { workspace = true }

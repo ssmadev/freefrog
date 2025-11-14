@@ -7,4 +7,4 @@ pub use project::{
     create_project, create_project_checkpoint, load_project, Project, ProjectData, ProjectMetadata,
     ProjectNode, ProjectNodeKind,
 };
-pub use terrain::{remove_topography, TopographyData};
+pub use terrain::{generate_satellite_imagery, remove_topography, TopographyData};
