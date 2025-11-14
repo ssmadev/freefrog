@@ -5707,26 +5707,14 @@ fn spawn_drillhole_instance(
     style: &DrillholeVisualStyle,
     rig: Option<&Rig>,
 ) -> (DrillholeRenderInstance, Vec3) {
-    // Calculate drillhole start position
-    // If rig is present, start trace from rig front (not center)
+    // Drillhole start is always at collar position
+    // Rig is only for visualization, doesn't affect trace line
     let collar_pos = Vec3::new(
         drillhole.collar.easting,
         drillhole.collar.elevation,
         drillhole.collar.northing,
     );
-    let start = if let Some(rig) = rig {
-        if let (Some(rig_length), Some(_rig_width), Some(_rig_height)) = (rig.length, rig.width, rig.height) {
-            // Start trace from rig front edge (in azimuth direction)
-            let azimuth_rad = drillhole.azimuth_deg.to_radians();
-            let horizontal_dir = Vec3::new(azimuth_rad.sin(), 0.0, azimuth_rad.cos());
-            // Move start point to rig front (half rig length forward in azimuth direction)
-            collar_pos + horizontal_dir * (rig_length * 0.5)
-        } else {
-            collar_pos
-        }
-    } else {
-        collar_pos
-    };
+    let start = collar_pos;
     
     let direction_raw = drillhole_direction(drillhole.azimuth_deg, drillhole.dip_deg);
     let direction = if direction_raw.length_squared() > f32::EPSILON {
