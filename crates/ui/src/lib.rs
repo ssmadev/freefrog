@@ -45,6 +45,7 @@ use bevy::math::primitives::{Cuboid, Cylinder, Sphere};
 use bevy::prelude::*;
 use bevy::render::alpha::AlphaMode;
 use bevy::window::PrimaryWindow;
+use bevy::gizmos::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use directories::ProjectDirs;
 use egui::{epaint::Hsva, TextureHandle};
@@ -67,7 +68,7 @@ use shared::{
     drain_progress_logs,
     drilling::{
         CollarLocation, Drillhole, DrillholeStatus, DrillingCrew, DrillingProject, Rig,
-        ShiftLength, ShiftPlan, ShiftSlot,
+        ShiftLength, ShiftPlan, ShiftSlot, MudPumpPosition,
     },
     take_earthdata_login_prompt, FreeFrogError,
 };
@@ -615,6 +616,14 @@ struct DrillholeUiState {
     awaiting_pick: bool,
     style_editor: Option<DrillholeStyleEditor>,
     open_data_tables: HashSet<TableWindowKey>,
+    setup_coords_window: Option<SetupCoordsWindow>,
+}
+
+#[derive(Clone)]
+struct SetupCoordsWindow {
+    project_id: u64,
+    drillhole_id: u64,
+    open: bool,
 }
 
 struct DrillholeFormState {
@@ -677,6 +686,19 @@ struct RigFormState {
     crews: Vec<CrewEntry>,
     new_crew_name: String,
     new_crew_slot_index: usize,
+    // Optional rig dimensions
+    length: Option<f32>,
+    width: Option<f32>,
+    height: Option<f32>,
+    // Optional rig color
+    color: [f32; 4], // RGBA
+    use_custom_color: bool,
+    // Mud pump and site configuration
+    mud_pump_position: Option<MudPumpPosition>,
+    mud_pit_length: Option<f32>,
+    mud_pit_width: Option<f32>,
+    mud_pit_distance: Option<f32>,
+    drill_site_size: Option<f32>,
 }
 
 impl RigFormState {
@@ -690,6 +712,16 @@ impl RigFormState {
         self.crews.clear();
         self.new_crew_name.clear();
         self.new_crew_slot_index = 0;
+        self.length = None;
+        self.width = None;
+        self.height = None;
+        self.color = [0.2, 0.6, 0.9, 1.0]; // Default blue color
+        self.use_custom_color = false;
+        self.mud_pump_position = None;
+        self.mud_pit_length = None;
+        self.mud_pit_width = None;
+        self.mud_pit_distance = None;
+        self.drill_site_size = None;
     }
 }
 
@@ -838,6 +870,16 @@ impl Default for RigFormState {
             crews: Vec::new(),
             new_crew_name: String::new(),
             new_crew_slot_index: 0,
+            length: None,
+            width: None,
+            height: None,
+            color: [0.2, 0.6, 0.9, 1.0],
+            use_custom_color: false,
+            mud_pump_position: None,
+            mud_pit_length: None,
+            mud_pit_width: None,
+            mud_pit_distance: None,
+            drill_site_size: None,
         }
     }
 }
@@ -855,6 +897,7 @@ impl Default for DrillholeUiState {
             awaiting_pick: false,
             style_editor: None,
             open_data_tables: HashSet::new(),
+            setup_coords_window: None,
         }
     }
 }
@@ -1102,7 +1145,7 @@ impl Plugin for GeoseekUiPlugin {
             )
             .add_systems(Update, workspace_ui.run_if(in_state(UiState::Workspace)))
             .add_systems(OnExit(UiState::Workspace), cleanup_workspace_scene)
-            .add_systems(Update, collect_progress_logs);
+            .add_systems(Update, (collect_progress_logs, draw_rig_boundaries));
     }
 }
 
@@ -2510,6 +2553,7 @@ fn workspace_ui(
     );
 
     drillhole_style_window(ctx, &mut drilling, &mut scene_layers, &mut drill_ui);
+    setup_coords_window(ctx, &mut drilling, &mut drill_ui);
     sync_drilling_to_project(&mut session, &drilling);
     autosave_drilling_workspace(&mut session, &mut drilling);
 }
@@ -2539,6 +2583,10 @@ struct DrillProjectRender {
 struct DrillholeRenderInstance {
     point: Entity,
     trace: Entity,
+    rig_prism: Option<Entity>, // Rig body (cuboid)
+    rig_mast: Option<Entity>,  // Rig mast (cylinder)
+    site_boundary: Option<Entity>, // Drill site boundary lines
+    mud_pit_boundary: Option<Entity>, // Mud pit boundary lines
 }
 
 struct DrillholePreviewRender {
@@ -2554,6 +2602,23 @@ struct DrillholePreviewMarker;
 struct DrillholeStyleEditor {
     project_id: u64,
     open: bool,
+}
+
+#[derive(Component)]
+struct SiteBoundaryLines {
+    center: Vec3,
+    size: f32,
+    azimuth_deg: f32,
+}
+
+#[derive(Component)]
+struct MudPitBoundaryLines {
+    center: Vec3,
+    length: f32,
+    width: f32,
+    distance: f32,
+    azimuth_deg: f32,
+    pump_position: Option<MudPumpPosition>,
 }
 
 #[derive(Component)]
@@ -3042,12 +3107,43 @@ fn render_scene_tree(
                                 return;
                             }
                             for drillhole in &project.drillholes {
+                                let label_text = format!(
+                                    "{} ({})",
+                                    drillhole.name,
+                                    drillhole.status.label()
+                                );
+                                let response = ui.selectable_label(false, &label_text);
+                                response.context_menu(|ui| {
+                                    if ui.button("Zoom to drillhole").clicked() {
+                                        zoom_requests.push(ZoomTarget::Drillhole(drillhole.id));
+                                        ui.close_menu();
+                                    }
+                                    
+                                    // Check if rig has dimensions
+                                    let has_rig_dimensions = drillhole.rig_id.and_then(|rig_id| {
+                                        project.rigs.iter().find(|r| r.id == rig_id)
+                                    }).and_then(|rig| {
+                                        if let (Some(_), Some(_), Some(_)) = (rig.length, rig.width, rig.height) {
+                                            Some(())
+                                        } else {
+                                            None
+                                        }
+                                    }).is_some();
+                                    
+                                    if has_rig_dimensions {
+                                        ui.separator();
+                                        if ui.button("Get Setup Coordinates").clicked() {
+                                            drill_ui.setup_coords_window = Some(SetupCoordsWindow {
+                                                project_id,
+                                                drillhole_id: drillhole.id,
+                                                open: true,
+                                            });
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                                
                                 ui.horizontal(|ui| {
-                                    ui.label(format!(
-                                        "{} ({})",
-                                        drillhole.name,
-                                        drillhole.status.label()
-                                    ));
                                     if ui.small_button("Zoom").clicked() {
                                         zoom_requests.push(ZoomTarget::Drillhole(drillhole.id));
                                     }
@@ -3192,6 +3288,396 @@ fn drillhole_style_window(
     editor.open = open;
     if !editor.open {
         ui_state.style_editor = None;
+    }
+}
+
+fn setup_coords_window(
+    ctx: &egui::Context,
+    drilling: &DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+) {
+    let Some(window) = ui_state.setup_coords_window.as_mut() else {
+        return;
+    };
+
+    let Some(project) = drilling.projects.iter().find(|p| p.id == window.project_id) else {
+        ui_state.setup_coords_window = None;
+        return;
+    };
+
+    let Some(drillhole) = project.drillholes.iter().find(|d| d.id == window.drillhole_id) else {
+        ui_state.setup_coords_window = None;
+        return;
+    };
+
+    let Some(rig) = drillhole.rig_id.and_then(|rig_id| {
+        project.rigs.iter().find(|r| r.id == rig_id)
+    }) else {
+        ui_state.setup_coords_window = None;
+        return;
+    };
+
+    let (Some(length), Some(width), Some(_height)) = (rig.length, rig.width, rig.height) else {
+        ui_state.setup_coords_window = None;
+        return;
+    };
+
+    if !window.open {
+        ui_state.setup_coords_window = None;
+        return;
+    }
+
+    // Calculate rig corner coordinates
+    let azimuth_rad = drillhole.azimuth_deg.to_radians();
+    let cos_az = azimuth_rad.cos();
+    let sin_az = azimuth_rad.sin();
+    
+    // Rig center is at collar
+    let center_e = drillhole.collar.easting;
+    let center_n = drillhole.collar.northing;
+    let center_z = drillhole.collar.elevation;
+    
+    // Rig orientation: length is along azimuth direction, width is perpendicular (right side)
+    // Azimuth: 0° = North (+Z), 90° = East (+X), clockwise
+    // Front of rig is in azimuth direction
+    // Front-left corner (A) - left side when facing azimuth direction
+    let a_e = center_e + (length * 0.5) * sin_az - (width * 0.5) * cos_az;
+    let a_n = center_n + (length * 0.5) * cos_az + (width * 0.5) * sin_az;
+    
+    // Front-right corner (B) - right side when facing azimuth direction
+    let b_e = center_e + (length * 0.5) * sin_az + (width * 0.5) * cos_az;
+    let b_n = center_n + (length * 0.5) * cos_az - (width * 0.5) * sin_az;
+    
+    // Rear-right corner (C) - back-right of rig
+    let c_e = center_e - (length * 0.5) * sin_az + (width * 0.5) * cos_az;
+    let c_n = center_n - (length * 0.5) * cos_az - (width * 0.5) * sin_az;
+
+    let mut open = window.open;
+    let title = format!("Setup Coordinates – {}", drillhole.name);
+    egui::Window::new(title)
+        .open(&mut open)
+        .collapsible(true)
+        .resizable(true)
+        .default_size(egui::vec2(600.0, 800.0))
+        .show(ctx, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.heading("Rig Setup Coordinates");
+            });
+            
+            ui.add_space(12.0);
+            
+            // 3D visualization diagram (top view)
+            ui.label(egui::RichText::new("Top View Diagram").heading());
+            ui.add_space(6.0);
+            
+            let diagram_size = egui::vec2(400.0, 300.0);
+            let (rect, response) = ui.allocate_exact_size(diagram_size, egui::Sense::hover());
+            
+            // Draw diagram
+            let painter = ui.painter();
+            let center = rect.center();
+            let scale = 150.0; // Scale factor for visualization
+            
+            // Draw rig outline (rectangle) - calculate 4th corner (rear-left)
+            let d_e = center_e - (length * 0.5) * sin_az - (width * 0.5) * cos_az;
+            let d_n = center_n - (length * 0.5) * cos_az + (width * 0.5) * sin_az;
+            
+            // Scale coordinates relative to center for visualization
+            let scale_factor = 0.1; // Adjust scale to fit in diagram
+            let rig_corners = [
+                egui::pos2(center.x + (a_e - center_e) * scale_factor, center.y + (a_n - center_n) * scale_factor),
+                egui::pos2(center.x + (b_e - center_e) * scale_factor, center.y + (b_n - center_n) * scale_factor),
+                egui::pos2(center.x + (c_e - center_e) * scale_factor, center.y + (c_n - center_n) * scale_factor),
+                egui::pos2(center.x + (d_e - center_e) * scale_factor, center.y + (d_n - center_n) * scale_factor),
+            ];
+            
+            // Draw rig rectangle
+            painter.line_segment([rig_corners[0], rig_corners[1]], egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 150, 255)));
+            painter.line_segment([rig_corners[1], rig_corners[2]], egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 150, 255)));
+            painter.line_segment([rig_corners[2], rig_corners[3]], egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 150, 255)));
+            painter.line_segment([rig_corners[3], rig_corners[0]], egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 150, 255)));
+            
+            // Draw stake points
+            let scale_factor = 0.1;
+            let stake_a_pos = egui::pos2(center.x + (a_e - center_e) * scale_factor, center.y + (a_n - center_n) * scale_factor);
+            let stake_b_pos = egui::pos2(center.x + (b_e - center_e) * scale_factor, center.y + (b_n - center_n) * scale_factor);
+            let stake_c_pos = egui::pos2(center.x + (c_e - center_e) * scale_factor, center.y + (c_n - center_n) * scale_factor);
+            
+            painter.circle_filled(stake_a_pos, 5.0, egui::Color32::from_rgb(255, 100, 100));
+            painter.text(stake_a_pos + egui::vec2(8.0, -8.0), egui::Align2::LEFT_TOP, "A", egui::FontId::proportional(14.0), egui::Color32::WHITE);
+            
+            painter.circle_filled(stake_b_pos, 5.0, egui::Color32::from_rgb(100, 255, 100));
+            painter.text(stake_b_pos + egui::vec2(8.0, -8.0), egui::Align2::LEFT_TOP, "B", egui::FontId::proportional(14.0), egui::Color32::WHITE);
+            
+            painter.circle_filled(stake_c_pos, 5.0, egui::Color32::from_rgb(255, 255, 100));
+            painter.text(stake_c_pos + egui::vec2(8.0, -8.0), egui::Align2::LEFT_TOP, "C", egui::FontId::proportional(14.0), egui::Color32::WHITE);
+            
+            // Draw azimuth direction arrow
+            let arrow_start = center;
+            let arrow_end = egui::pos2(center.x + sin_az * 50.0, center.y + cos_az * 50.0);
+            painter.line_segment([arrow_start, arrow_end], egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 200, 0)));
+            // Draw arrowhead
+            let arrow_dir = (arrow_end - arrow_start).normalized();
+            let arrow_perp = egui::vec2(-arrow_dir.y, arrow_dir.x);
+            let arrowhead1 = arrow_end - arrow_dir * 8.0 + arrow_perp * 4.0;
+            let arrowhead2 = arrow_end - arrow_dir * 8.0 - arrow_perp * 4.0;
+            painter.line_segment([arrow_end, arrowhead1], egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 200, 0)));
+            painter.line_segment([arrow_end, arrowhead2], egui::Stroke::new(2.0, egui::Color32::from_rgb(255, 200, 0)));
+            painter.text(arrow_end + egui::vec2(5.0, -5.0), egui::Align2::LEFT_TOP, format!("Az: {:.0}°", drillhole.azimuth_deg), 
+                        egui::FontId::proportional(10.0), egui::Color32::from_rgb(255, 200, 0));
+            
+            ui.add_space(12.0);
+            
+            ui.label(egui::RichText::new("Purpose").heading());
+            ui.label("These coordinates are used for the three-stake method to orient the drill rig on site. The three stakes (A, B, C) define the rig's position and orientation.");
+            
+            ui.add_space(8.0);
+            
+            ui.label(egui::RichText::new("⚠️ Important Warning").color(egui::Color32::from_rgb(255, 200, 0)));
+            ui.label(egui::RichText::new("If the drillhole collar coordinates were not surveyed using DGPS (Differential GPS), do NOT use these coordinates for rig orientation. Use traditional surveying methods instead.").color(egui::Color32::from_rgb(255, 100, 100)));
+            
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            
+            ui.label(egui::RichText::new("Rig Dimensions").heading());
+            ui.horizontal(|ui| {
+                ui.label(format!("Length: {:.2} m", length));
+                ui.label(format!("Width: {:.2} m", width));
+                ui.label(format!("Height: {:.2} m", rig.height.unwrap_or(0.0)));
+            });
+            
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            
+            ui.label(egui::RichText::new("Stake Coordinates").heading());
+            
+            // Corner A (Front-left)
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Stake A (Front-Left)").strong());
+            ui.horizontal(|ui| {
+                ui.label(format!("Easting: {:.3}", a_e));
+                ui.label(format!("Northing: {:.3}", a_n));
+                ui.label(format!("Elevation: {:.3}", center_z));
+            });
+            let coord_a = format!("{:.3}, {:.3}, {:.3}", a_e, a_n, center_z);
+            ui.horizontal(|ui| {
+                if ui.button("📋 Copy A").clicked() {
+                    ui.output_mut(|o| o.copied_text = coord_a.clone());
+                }
+                ui.label(egui::RichText::new(&coord_a).monospace());
+            });
+            
+            ui.add_space(8.0);
+            
+            // Corner B (Front-right)
+            ui.label(egui::RichText::new("Stake B (Front-Right)").strong());
+            ui.horizontal(|ui| {
+                ui.label(format!("Easting: {:.3}", b_e));
+                ui.label(format!("Northing: {:.3}", b_n));
+                ui.label(format!("Elevation: {:.3}", center_z));
+            });
+            let coord_b = format!("{:.3}, {:.3}, {:.3}", b_e, b_n, center_z);
+            ui.horizontal(|ui| {
+                if ui.button("📋 Copy B").clicked() {
+                    ui.output_mut(|o| o.copied_text = coord_b.clone());
+                }
+                ui.label(egui::RichText::new(&coord_b).monospace());
+            });
+            
+            ui.add_space(8.0);
+            
+            // Corner C (Rear-right)
+            ui.label(egui::RichText::new("Stake C (Rear-Right)").strong());
+            ui.horizontal(|ui| {
+                ui.label(format!("Easting: {:.3}", c_e));
+                ui.label(format!("Northing: {:.3}", c_n));
+                ui.label(format!("Elevation: {:.3}", center_z));
+            });
+            let coord_c = format!("{:.3}, {:.3}, {:.3}", c_e, c_n, center_z);
+            ui.horizontal(|ui| {
+                if ui.button("📋 Copy C").clicked() {
+                    ui.output_mut(|o| o.copied_text = coord_c.clone());
+                }
+                ui.label(egui::RichText::new(&coord_c).monospace());
+            });
+            
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            
+            // Copy all button
+            let all_coords = format!("A: {}\nB: {}\nC: {}", coord_a, coord_b, coord_c);
+            if ui.button("📋 Copy All Coordinates").clicked() {
+                ui.output_mut(|o| o.copied_text = all_coords.clone());
+            }
+            
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            
+            ui.label(egui::RichText::new("Drillhole Information").heading());
+            ui.label(format!("Azimuth: {:.1}°", drillhole.azimuth_deg));
+            ui.label(format!("Dip: {:.1}°", drillhole.dip_deg));
+            ui.label(format!("Planned Depth: {:.1} m", drillhole.planned_depth));
+            
+            // Mud pit coordinates
+            if let (Some((pit_length, pit_width)), Some(pit_distance)) = (rig.mud_pit_size, rig.mud_pit_distance) {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                
+                ui.label(egui::RichText::new("Mud Pit Coordinates").heading());
+                ui.label(format!("Pit size: {:.2} × {:.2} m, Distance: {:.2} m", pit_length, pit_width, pit_distance));
+                
+                // Calculate mud pit position based on mud pump position
+                let (pit_offset_e, pit_offset_n) = match rig.mud_pump_position {
+                    Some(MudPumpPosition::Left) => {
+                        // Left side: perpendicular to azimuth, left direction
+                        (-pit_distance * cos_az, pit_distance * sin_az)
+                    }
+                    Some(MudPumpPosition::Right) => {
+                        // Right side: perpendicular to azimuth, right direction
+                        (pit_distance * cos_az, -pit_distance * sin_az)
+                    }
+                    Some(MudPumpPosition::Rear) => {
+                        // Rear: opposite to azimuth
+                        (-pit_distance * sin_az, -pit_distance * cos_az)
+                    }
+                    None => {
+                        // Default: right side
+                        (pit_distance * cos_az, -pit_distance * sin_az)
+                    }
+                };
+                
+                let pit_center_e = center_e + pit_offset_e;
+                let pit_center_n = center_n + pit_offset_n;
+                
+                // Mud pit corners (rectangle)
+                let pit_a_e = pit_center_e + (pit_length * 0.5) * sin_az - (pit_width * 0.5) * cos_az;
+                let pit_a_n = pit_center_n + (pit_length * 0.5) * cos_az + (pit_width * 0.5) * sin_az;
+                
+                let pit_b_e = pit_center_e + (pit_length * 0.5) * sin_az + (pit_width * 0.5) * cos_az;
+                let pit_b_n = pit_center_n + (pit_length * 0.5) * cos_az - (pit_width * 0.5) * sin_az;
+                
+                let pit_c_e = pit_center_e - (pit_length * 0.5) * sin_az + (pit_width * 0.5) * cos_az;
+                let pit_c_n = pit_center_n - (pit_length * 0.5) * cos_az - (pit_width * 0.5) * sin_az;
+                
+                let pit_d_e = pit_center_e - (pit_length * 0.5) * sin_az - (pit_width * 0.5) * cos_az;
+                let pit_d_n = pit_center_n - (pit_length * 0.5) * cos_az + (pit_width * 0.5) * sin_az;
+                
+                ui.label(egui::RichText::new("Corner A").strong());
+                let pit_coord_a = format!("{:.3}, {:.3}, {:.3}", pit_a_e, pit_a_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = pit_coord_a.clone());
+                    }
+                    ui.label(egui::RichText::new(&pit_coord_a).monospace());
+                });
+                
+                ui.label(egui::RichText::new("Corner B").strong());
+                let pit_coord_b = format!("{:.3}, {:.3}, {:.3}", pit_b_e, pit_b_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = pit_coord_b.clone());
+                    }
+                    ui.label(egui::RichText::new(&pit_coord_b).monospace());
+                });
+                
+                ui.label(egui::RichText::new("Corner C").strong());
+                let pit_coord_c = format!("{:.3}, {:.3}, {:.3}", pit_c_e, pit_c_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = pit_coord_c.clone());
+                    }
+                    ui.label(egui::RichText::new(&pit_coord_c).monospace());
+                });
+                
+                ui.label(egui::RichText::new("Corner D").strong());
+                let pit_coord_d = format!("{:.3}, {:.3}, {:.3}", pit_d_e, pit_d_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = pit_coord_d.clone());
+                    }
+                    ui.label(egui::RichText::new(&pit_coord_d).monospace());
+                });
+                
+                let all_pit_coords = format!("A: {}\nB: {}\nC: {}\nD: {}", pit_coord_a, pit_coord_b, pit_coord_c, pit_coord_d);
+                if ui.button("📋 Copy All Mud Pit Coordinates").clicked() {
+                    ui.output_mut(|o| o.copied_text = all_pit_coords.clone());
+                }
+            }
+            
+            // Drill site coordinates
+            if let Some(site_size) = rig.drill_site_size {
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(8.0);
+                
+                ui.label(egui::RichText::new("Drill Site Coordinates (Square)").heading());
+                ui.label(format!("Site size: {:.2} × {:.2} m", site_size, site_size));
+                
+                // Square site centered on rig
+                let half_size = site_size * 0.5;
+                let site_a_e = center_e + half_size * sin_az - half_size * cos_az;
+                let site_a_n = center_n + half_size * cos_az + half_size * sin_az;
+                
+                let site_b_e = center_e + half_size * sin_az + half_size * cos_az;
+                let site_b_n = center_n + half_size * cos_az - half_size * sin_az;
+                
+                let site_c_e = center_e - half_size * sin_az + half_size * cos_az;
+                let site_c_n = center_n - half_size * cos_az - half_size * sin_az;
+                
+                let site_d_e = center_e - half_size * sin_az - half_size * cos_az;
+                let site_d_n = center_n - half_size * cos_az + half_size * sin_az;
+                
+                ui.label(egui::RichText::new("Corner A").strong());
+                let site_coord_a = format!("{:.3}, {:.3}, {:.3}", site_a_e, site_a_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = site_coord_a.clone());
+                    }
+                    ui.label(egui::RichText::new(&site_coord_a).monospace());
+                });
+                
+                ui.label(egui::RichText::new("Corner B").strong());
+                let site_coord_b = format!("{:.3}, {:.3}, {:.3}", site_b_e, site_b_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = site_coord_b.clone());
+                    }
+                    ui.label(egui::RichText::new(&site_coord_b).monospace());
+                });
+                
+                ui.label(egui::RichText::new("Corner C").strong());
+                let site_coord_c = format!("{:.3}, {:.3}, {:.3}", site_c_e, site_c_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = site_coord_c.clone());
+                    }
+                    ui.label(egui::RichText::new(&site_coord_c).monospace());
+                });
+                
+                ui.label(egui::RichText::new("Corner D").strong());
+                let site_coord_d = format!("{:.3}, {:.3}, {:.3}", site_d_e, site_d_n, center_z);
+                ui.horizontal(|ui| {
+                    if ui.button("📋 Copy").clicked() {
+                        ui.output_mut(|o| o.copied_text = site_coord_d.clone());
+                    }
+                    ui.label(egui::RichText::new(&site_coord_d).monospace());
+                });
+                
+                let all_site_coords = format!("A: {}\nB: {}\nC: {}\nD: {}", site_coord_a, site_coord_b, site_coord_c, site_coord_d);
+                if ui.button("📋 Copy All Drill Site Coordinates").clicked() {
+                    ui.output_mut(|o| o.copied_text = all_site_coords.clone());
+                }
+            }
+        });
+
+    window.open = open;
+    if !window.open {
+        ui_state.setup_coords_window = None;
     }
 }
 
@@ -3707,6 +4193,14 @@ fn drillhole_editor_window(
         shift_length: ShiftLength,
         plan: ShiftPlan,
         crews: Vec<CrewEntry>,
+        length: Option<f32>,
+        width: Option<f32>,
+        height: Option<f32>,
+        color: Option<[f32; 4]>,
+        mud_pump_position: Option<MudPumpPosition>,
+        mud_pit_size: Option<(f32, f32)>,
+        mud_pit_distance: Option<f32>,
+        drill_site_size: Option<f32>,
     }
 
     #[derive(Default)]
@@ -4158,6 +4652,124 @@ fn drillhole_editor_window(
                     }
                 });
 
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Rig Dimensions (Optional)").heading());
+                ui.label("Enter rig dimensions in meters for 3D visualization.");
+                
+                ui.horizontal(|ui| {
+                    ui.label("Length (m):");
+                    let mut length_str = ui_state.rig_form.length.map(|v| v.to_string()).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut length_str).changed() {
+                        ui_state.rig_form.length = length_str.parse::<f32>().ok().filter(|&v| v > 0.0);
+                    }
+                });
+                
+                ui.horizontal(|ui| {
+                    ui.label("Width (m):");
+                    let mut width_str = ui_state.rig_form.width.map(|v| v.to_string()).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut width_str).changed() {
+                        ui_state.rig_form.width = width_str.parse::<f32>().ok().filter(|&v| v > 0.0);
+                    }
+                });
+                
+                ui.horizontal(|ui| {
+                    ui.label("Height (m):");
+                    let mut height_str = ui_state.rig_form.height.map(|v| v.to_string()).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut height_str).changed() {
+                        ui_state.rig_form.height = height_str.parse::<f32>().ok().filter(|&v| v > 0.0);
+                    }
+                });
+                
+                ui.add_space(6.0);
+                ui.checkbox(&mut ui_state.rig_form.use_custom_color, "Use custom color");
+                if ui_state.rig_form.use_custom_color {
+                    ui.horizontal(|ui| {
+                        ui.label("Color:");
+                        let mut rgb = [
+                            ui_state.rig_form.color[0],
+                            ui_state.rig_form.color[1],
+                            ui_state.rig_form.color[2],
+                        ];
+                        if ui.color_edit_button_rgb(&mut rgb).changed() {
+                            ui_state.rig_form.color[0] = rgb[0];
+                            ui_state.rig_form.color[1] = rgb[1];
+                            ui_state.rig_form.color[2] = rgb[2];
+                        }
+                    });
+                }
+                
+                ui.add_space(12.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Mud Pump & Site Configuration (Optional)").heading());
+                
+                ui.horizontal(|ui| {
+                    ui.label("Mud pump position:");
+                    let mut pos_idx = ui_state.rig_form.mud_pump_position.map(|p| match p {
+                        MudPumpPosition::Left => 0,
+                        MudPumpPosition::Right => 1,
+                        MudPumpPosition::Rear => 2,
+                    }).unwrap_or(0);
+                    egui::ComboBox::from_id_source("mud_pump_pos")
+                        .selected_text(match pos_idx {
+                            0 => "Left",
+                            1 => "Right",
+                            2 => "Rear",
+                            _ => "None",
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(pos_idx == 0, "Left").clicked() {
+                                pos_idx = 0;
+                                ui_state.rig_form.mud_pump_position = Some(MudPumpPosition::Left);
+                            }
+                            if ui.selectable_label(pos_idx == 1, "Right").clicked() {
+                                pos_idx = 1;
+                                ui_state.rig_form.mud_pump_position = Some(MudPumpPosition::Right);
+                            }
+                            if ui.selectable_label(pos_idx == 2, "Rear").clicked() {
+                                pos_idx = 2;
+                                ui_state.rig_form.mud_pump_position = Some(MudPumpPosition::Rear);
+                            }
+                        });
+                    if ui.button("Clear").clicked() {
+                        ui_state.rig_form.mud_pump_position = None;
+                    }
+                });
+                
+                ui.add_space(6.0);
+                ui.label("Mud pit dimensions:");
+                ui.horizontal(|ui| {
+                    ui.label("Length (m):");
+                    let mut length_str = ui_state.rig_form.mud_pit_length.map(|v| v.to_string()).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut length_str).changed() {
+                        ui_state.rig_form.mud_pit_length = length_str.parse::<f32>().ok().filter(|&v| v > 0.0);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Width (m):");
+                    let mut width_str = ui_state.rig_form.mud_pit_width.map(|v| v.to_string()).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut width_str).changed() {
+                        ui_state.rig_form.mud_pit_width = width_str.parse::<f32>().ok().filter(|&v| v > 0.0);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Distance from rig (m):");
+                    let mut dist_str = ui_state.rig_form.mud_pit_distance.map(|v| v.to_string()).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut dist_str).changed() {
+                        ui_state.rig_form.mud_pit_distance = dist_str.parse::<f32>().ok().filter(|&v| v > 0.0);
+                    }
+                });
+                
+                ui.add_space(6.0);
+                ui.label("Drill site size (square):");
+                ui.horizontal(|ui| {
+                    ui.label("Side length (m):");
+                    let mut size_str = ui_state.rig_form.drill_site_size.map(|v| v.to_string()).unwrap_or_default();
+                    if ui.text_edit_singleline(&mut size_str).changed() {
+                        ui_state.rig_form.drill_site_size = size_str.parse::<f32>().ok().filter(|&v| v > 0.0);
+                    }
+                });
+                
                 ui.add_space(6.0);
                 if ui.button("Create rig").clicked() {
                     let rig_id = ui_state.rig_form.rig_id.trim();
@@ -4175,6 +4787,22 @@ fn drillhole_editor_window(
                             shift_length,
                             plan,
                             crews: ui_state.rig_form.crews.clone(),
+                            length: ui_state.rig_form.length,
+                            width: ui_state.rig_form.width,
+                            height: ui_state.rig_form.height,
+                            color: if ui_state.rig_form.use_custom_color {
+                                Some(ui_state.rig_form.color)
+                            } else {
+                                None
+                            },
+                            mud_pump_position: ui_state.rig_form.mud_pump_position,
+                            mud_pit_size: if let (Some(l), Some(w)) = (ui_state.rig_form.mud_pit_length, ui_state.rig_form.mud_pit_width) {
+                                Some((l, w))
+                            } else {
+                                None
+                            },
+                            mud_pit_distance: ui_state.rig_form.mud_pit_distance,
+                            drill_site_size: ui_state.rig_form.drill_site_size,
                         });
                         actions.set_status("Rig added to project.");
                         actions.reset_rig_form = true;
@@ -4368,6 +4996,14 @@ fn drillhole_editor_window(
             shift_plan: rig_action.plan,
             crews,
             active: true,
+            length: rig_action.length,
+            width: rig_action.width,
+            height: rig_action.height,
+            color: rig_action.color,
+            mud_pump_position: rig_action.mud_pump_position,
+            mud_pit_size: rig_action.mud_pit_size,
+            mud_pit_distance: rig_action.mud_pit_distance,
+            drill_site_size: rig_action.drill_site_size,
         });
         workspace.mark_changed();
     }
@@ -5016,6 +5652,11 @@ fn rebuild_drillhole_projects(
 
         let mut drillhole_map = HashMap::new();
         for drillhole in &project.drillholes {
+            // Get rig info if assigned
+            let rig = drillhole.rig_id.and_then(|rig_id| {
+                project.rigs.iter().find(|r| r.id == rig_id)
+            });
+            
             let (render_instance, position) = spawn_drillhole_instance(
                 commands,
                 project_root,
@@ -5023,6 +5664,7 @@ fn rebuild_drillhole_projects(
                 materials,
                 drillhole,
                 &style,
+                rig,
             );
             drillhole_map.insert(drillhole.id, render_instance);
             scene_state
@@ -5047,6 +5689,7 @@ fn spawn_drillhole_instance(
     materials: &mut Assets<StandardMaterial>,
     drillhole: &Drillhole,
     style: &DrillholeVisualStyle,
+    rig: Option<&Rig>,
 ) -> (DrillholeRenderInstance, Vec3) {
     let start = Vec3::new(
         drillhole.collar.easting,
@@ -5155,7 +5798,144 @@ fn spawn_drillhole_instance(
         .set_parent(parent)
         .id();
 
-    (DrillholeRenderInstance { point, trace }, start)
+    // Render rig if dimensions are provided
+    let (rig_prism, rig_mast) = if let Some(rig) = rig {
+        if let (Some(length), Some(width), Some(height)) = (rig.length, rig.width, rig.height) {
+            let rig_color = if let Some(color) = rig.color {
+                Color::srgba(color[0], color[1], color[2], color[3])
+            } else {
+                Color::srgb(0.3, 0.3, 0.35) // Default gray
+            };
+            
+            let rig_material = materials.add(StandardMaterial {
+                base_color: rig_color,
+                alpha_mode: AlphaMode::Opaque,
+                perceptual_roughness: 0.7,
+                metallic: 0.1,
+                reflectance: 0.05,
+                ..default()
+            });
+            
+            // Rig body (cuboid) - positioned at collar, oriented along azimuth
+            // Azimuth: 0° = North, 90° = East, clockwise
+            // In 3D: X = East, Z = North, so azimuth 0° points to +Z
+            let azimuth_rad = drillhole.azimuth_deg.to_radians();
+            // Rig length is along azimuth direction, width is perpendicular
+            // Rotation: Y-axis rotation by -azimuth (negative because Bevy uses right-handed)
+            let rig_rotation = Quat::from_rotation_y(-azimuth_rad);
+            let rig_center = start + Vec3::Y * (height * 0.5);
+            
+            // Rig body: length is along azimuth (Z-axis in local space), width is perpendicular (X-axis)
+            // Cuboid dimensions: (width, height, length) = (X, Y, Z)
+            let rig_prism_entity = commands
+                .spawn((
+                    Name::new(format!("{} Rig Body", drillhole.name)),
+                    PbrBundle {
+                        mesh: meshes.add(Mesh::from(Cuboid::new(width, height, length))),
+                        material: rig_material.clone(),
+                        transform: Transform {
+                            translation: rig_center,
+                            rotation: rig_rotation,
+                            scale: Vec3::ONE,
+                        },
+                        ..default()
+                    },
+                ))
+                .set_parent(parent)
+                .id();
+            
+            // Rig mast (cylinder) - follows drillhole direction, stops at trace line
+            let mast_radius = 0.15; // 15cm mast radius
+            let mast_start = start + Vec3::Y * height; // Start at top of rig
+            let mast_length = drillhole.planned_depth; // Mast follows drillhole to its end
+            let mast_end = start + direction * mast_length;
+            let mast_mid = (mast_start + mast_end) * 0.5;
+            let mast_direction = if (mast_end - mast_start).length_squared() > f32::EPSILON {
+                (mast_end - mast_start).normalize()
+            } else {
+                Vec3::Y
+            };
+            
+            let mast_rotation = if mast_direction.length_squared() > f32::EPSILON {
+                Quat::from_rotation_arc(Vec3::Y, mast_direction)
+            } else {
+                Quat::IDENTITY
+            };
+            
+            let actual_mast_length = (mast_end - mast_start).length();
+            let rig_mast_entity = if actual_mast_length > 0.1 {
+                Some(commands
+                    .spawn((
+                        Name::new(format!("{} Rig Mast", drillhole.name)),
+                        PbrBundle {
+                            mesh: meshes.add(Mesh::from(Cylinder::new(mast_radius, actual_mast_length))),
+                            material: rig_material,
+                            transform: Transform {
+                                translation: mast_mid,
+                                rotation: mast_rotation,
+                                scale: Vec3::ONE,
+                            },
+                            ..default()
+                        },
+                    ))
+                    .set_parent(parent)
+                    .id())
+            } else {
+                None
+            };
+            
+            (Some(rig_prism_entity), rig_mast_entity)
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    // Create boundary line components for animated visualization
+    let (site_boundary, mud_pit_boundary) = if let Some(rig) = rig {
+        let site_boundary_comp = if let Some(site_size) = rig.drill_site_size {
+            Some(SiteBoundaryLines {
+                center: start,
+                size: site_size,
+                azimuth_deg: drillhole.azimuth_deg,
+            })
+        } else {
+            None
+        };
+        
+        let mud_pit_boundary_comp = if let (Some((pit_length, pit_width)), Some(pit_distance)) = (rig.mud_pit_size, rig.mud_pit_distance) {
+            Some(MudPitBoundaryLines {
+                center: start,
+                length: pit_length,
+                width: pit_width,
+                distance: pit_distance,
+                azimuth_deg: drillhole.azimuth_deg,
+                pump_position: rig.mud_pump_position,
+            })
+        } else {
+            None
+        };
+        
+        // Spawn entities for boundary lines
+        let site_entity = site_boundary_comp.map(|comp| {
+            commands.spawn((Name::new(format!("{} Site Boundary", drillhole.name)), comp))
+                .set_parent(parent)
+                .id()
+        });
+        
+        let mud_entity = mud_pit_boundary_comp.map(|comp| {
+            commands.spawn((Name::new(format!("{} Mud Pit Boundary", drillhole.name)), comp))
+                .set_parent(parent)
+                .id()
+        });
+        
+        (site_entity, mud_entity)
+    } else {
+        (None, None)
+    };
+
+    (DrillholeRenderInstance { point, trace, rig_prism, rig_mast, site_boundary, mud_pit_boundary }, start)
 }
 
 fn update_drillhole_preview_entities(
@@ -5415,6 +6195,112 @@ fn restore_hidden_drillholes(commands: &mut Commands, scene_state: &WorkspaceSce
                 entity.insert(Visibility::Visible);
             }
         }
+    }
+}
+
+fn draw_rig_boundaries(
+    time: Res<Time>,
+    mut gizmos: Gizmos,
+    site_query: Query<&SiteBoundaryLines>,
+    mud_pit_query: Query<&MudPitBoundaryLines>,
+) {
+    // Animated site boundaries
+    for site in site_query.iter() {
+        let azimuth_rad = site.azimuth_deg.to_radians();
+        let cos_az = azimuth_rad.cos();
+        let sin_az = azimuth_rad.sin();
+        let half_size = site.size * 0.5;
+        
+        // Calculate square corners (in world space: X=East, Z=North)
+        let a = site.center + Vec3::new(
+            half_size * sin_az - half_size * cos_az,
+            0.1, // Slightly above ground
+            half_size * cos_az + half_size * sin_az,
+        );
+        let b = site.center + Vec3::new(
+            half_size * sin_az + half_size * cos_az,
+            0.1,
+            half_size * cos_az - half_size * sin_az,
+        );
+        let c = site.center + Vec3::new(
+            -half_size * sin_az + half_size * cos_az,
+            0.1,
+            -half_size * cos_az - half_size * sin_az,
+        );
+        let d = site.center + Vec3::new(
+            -half_size * sin_az - half_size * cos_az,
+            0.1,
+            -half_size * cos_az + half_size * sin_az,
+        );
+        
+        // Animated color (pulsing)
+        let pulse = (time.elapsed_seconds() * 2.0).sin() * 0.5 + 0.5;
+        let alpha = 0.3 + pulse * 0.4;
+        let color = Color::srgba(0.2, 0.8, 1.0, alpha);
+        
+        // Draw square boundary
+        gizmos.line(a, b, color);
+        gizmos.line(b, c, color);
+        gizmos.line(c, d, color);
+        gizmos.line(d, a, color);
+    }
+    
+    // Animated mud pit boundaries
+    for mud_pit in mud_pit_query.iter() {
+        let azimuth_rad = mud_pit.azimuth_deg.to_radians();
+        let cos_az = azimuth_rad.cos();
+        let sin_az = azimuth_rad.sin();
+        
+        // Calculate mud pit position based on pump position
+        let (offset_e, offset_n) = match mud_pit.pump_position {
+            Some(MudPumpPosition::Left) => {
+                (-mud_pit.distance * cos_az, mud_pit.distance * sin_az)
+            }
+            Some(MudPumpPosition::Right) => {
+                (mud_pit.distance * cos_az, -mud_pit.distance * sin_az)
+            }
+            Some(MudPumpPosition::Rear) => {
+                (-mud_pit.distance * sin_az, -mud_pit.distance * cos_az)
+            }
+            None => {
+                (mud_pit.distance * cos_az, -mud_pit.distance * sin_az)
+            }
+        };
+        
+        let pit_center = mud_pit.center + Vec3::new(offset_e, 0.1, offset_n);
+        
+        // Calculate rectangle corners
+        let pit_a = pit_center + Vec3::new(
+            (mud_pit.length * 0.5) * sin_az - (mud_pit.width * 0.5) * cos_az,
+            0.1,
+            (mud_pit.length * 0.5) * cos_az + (mud_pit.width * 0.5) * sin_az,
+        );
+        let pit_b = pit_center + Vec3::new(
+            (mud_pit.length * 0.5) * sin_az + (mud_pit.width * 0.5) * cos_az,
+            0.1,
+            (mud_pit.length * 0.5) * cos_az - (mud_pit.width * 0.5) * sin_az,
+        );
+        let pit_c = pit_center + Vec3::new(
+            -(mud_pit.length * 0.5) * sin_az + (mud_pit.width * 0.5) * cos_az,
+            0.1,
+            -(mud_pit.length * 0.5) * cos_az - (mud_pit.width * 0.5) * sin_az,
+        );
+        let pit_d = pit_center + Vec3::new(
+            -(mud_pit.length * 0.5) * sin_az - (mud_pit.width * 0.5) * cos_az,
+            0.1,
+            -(mud_pit.length * 0.5) * cos_az + (mud_pit.width * 0.5) * sin_az,
+        );
+        
+        // Animated color (pulsing, different from site)
+        let pulse = (time.elapsed_seconds() * 1.5 + 1.0).sin() * 0.5 + 0.5;
+        let alpha = 0.3 + pulse * 0.4;
+        let color = Color::srgba(1.0, 0.6, 0.2, alpha);
+        
+        // Draw rectangle boundary
+        gizmos.line(pit_a, pit_b, color);
+        gizmos.line(pit_b, pit_c, color);
+        gizmos.line(pit_c, pit_d, color);
+        gizmos.line(pit_d, pit_a, color);
     }
 }
 

@@ -101,6 +101,35 @@ pub struct Rig {
     pub crews: Vec<DrillingCrew>,
     #[serde(default = "default_true")]
     pub active: bool,
+    // Optional rig dimensions for visualization (in meters)
+    #[serde(default)]
+    pub length: Option<f32>,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    // Optional rig color (RGBA)
+    #[serde(default)]
+    pub color: Option<[f32; 4]>, // [r, g, b, a] in 0.0-1.0 range
+    // Mud pump position: Left, Right, or Rear
+    #[serde(default)]
+    pub mud_pump_position: Option<MudPumpPosition>,
+    // Mud pit dimensions (length, width in meters)
+    #[serde(default)]
+    pub mud_pit_size: Option<(f32, f32)>,
+    // Distance from rig center to mud pit center (meters)
+    #[serde(default)]
+    pub mud_pit_distance: Option<f32>,
+    // Drill site size (square side length in meters)
+    #[serde(default)]
+    pub drill_site_size: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MudPumpPosition {
+    Left,
+    Right,
+    Rear,
 }
 
 fn default_true() -> bool {
