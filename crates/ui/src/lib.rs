@@ -5707,14 +5707,26 @@ fn spawn_drillhole_instance(
     style: &DrillholeVisualStyle,
     rig: Option<&Rig>,
 ) -> (DrillholeRenderInstance, Vec3) {
-    // Drillhole start is always at collar position
-    // Rig is only for visualization, doesn't affect trace line
+    // Calculate drillhole start position
+    // If rig is present, start trace from rig front (not center)
     let collar_pos = Vec3::new(
         drillhole.collar.easting,
         drillhole.collar.elevation,
         drillhole.collar.northing,
     );
-    let start = collar_pos;
+    let start = if let Some(rig) = rig {
+        if let (Some(rig_length), Some(_rig_width), Some(_rig_height)) = (rig.length, rig.width, rig.height) {
+            // Start trace from rig front edge (in azimuth direction)
+            let azimuth_rad = drillhole.azimuth_deg.to_radians();
+            let horizontal_dir = Vec3::new(azimuth_rad.sin(), 0.0, azimuth_rad.cos());
+            // Move start point to rig front (half rig length forward in azimuth direction)
+            collar_pos + horizontal_dir * (rig_length * 0.5)
+        } else {
+            collar_pos
+        }
+    } else {
+        collar_pos
+    };
     
     let direction_raw = drillhole_direction(drillhole.azimuth_deg, drillhole.dip_deg);
     let direction = if direction_raw.length_squared() > f32::EPSILON {
@@ -5870,47 +5882,8 @@ fn spawn_drillhole_instance(
                 .set_parent(parent)
                 .id();
             
-            // Rig mast (cylinder) - follows drillhole direction, stops at trace line
-            let mast_radius = 0.15; // 15cm mast radius
-            let mast_start = collar_pos + Vec3::Y * height; // Start at top of rig
-            let mast_length = drillhole.planned_depth; // Mast follows drillhole to its end
-            let mast_end = start + direction * mast_length;
-            let mast_mid = (mast_start + mast_end) * 0.5;
-            let mast_direction = if (mast_end - mast_start).length_squared() > f32::EPSILON {
-                (mast_end - mast_start).normalize()
-            } else {
-                Vec3::Y
-            };
-            
-            let mast_rotation = if mast_direction.length_squared() > f32::EPSILON {
-                Quat::from_rotation_arc(Vec3::Y, mast_direction)
-            } else {
-                Quat::IDENTITY
-            };
-            
-            let actual_mast_length = (mast_end - mast_start).length();
-            let rig_mast_entity = if actual_mast_length > 0.1 {
-                Some(commands
-                    .spawn((
-                        Name::new(format!("{} Rig Mast", drillhole.name)),
-                        PbrBundle {
-                            mesh: meshes.add(Mesh::from(Cylinder::new(mast_radius, actual_mast_length))),
-                            material: rig_material,
-                            transform: Transform {
-                                translation: mast_mid,
-                                rotation: mast_rotation,
-                                scale: Vec3::ONE,
-                            },
-                            ..default()
-                        },
-                    ))
-                    .set_parent(parent)
-                    .id())
-            } else {
-                None
-            };
-            
-            (Some(rig_prism_entity), rig_mast_entity)
+            // Rig mast removed - only rig body (prism) is shown
+            (Some(rig_prism_entity), None)
         } else {
             (None, None)
         }
