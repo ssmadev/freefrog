@@ -67,7 +67,7 @@ use shared::{
     drain_progress_logs,
     drilling::{
         CollarLocation, Drillhole, DrillholeStatus, DrillingCrew, DrillingProject, Rig,
-        ShiftLength, ShiftPlan, ShiftSlot, MudPumpPosition, SurveyPoint, IntervalGroup, IntervalRecord,
+        ShiftLength, ShiftPlan, ShiftSlot, MudPumpPosition, SurveyPoint, IntervalGroup, IntervalRecord, IntervalVisualization,
     },
     take_earthdata_login_prompt, FreeFrogError,
 };
@@ -637,6 +637,12 @@ struct IntervalGroupEditor {
     name: String,
     custom_columns: Vec<String>,
     open: bool,
+    // Visualization settings
+    color_column: Option<String>,
+    min_value: Option<f32>,
+    max_value: Option<f32>,
+    opacity: f32,
+    thickness: f32,
 }
 
 #[derive(Clone)]
@@ -2655,6 +2661,7 @@ struct DrillholeRenderInstance {
     rig_mast: Option<Entity>,  // Rig mast (cylinder)
     site_boundary: Option<Entity>, // Drill site boundary lines
     mud_pit_boundary: Option<Entity>, // Mud pit boundary lines
+    interval_segments: Vec<Entity>, // Interval visualization segments
 }
 
 struct DrillholePreviewRender {
@@ -3799,6 +3806,57 @@ fn draw_data_group_tables(
         "Interval tables",
     );
     data_group_section(ui, drilling, ui_state, DataTableKind::Point, "Point tables");
+    
+    // Show interval groups for each project
+    for project in &drilling.projects {
+        if !project.interval_groups.is_empty() {
+            ui.add_space(4.0);
+            ui.strong(format!("{} – Interval Groups", project.name));
+            ui.indent(format!("interval_groups_{}", project.id), |ui| {
+                for group in &project.interval_groups {
+                    let response = ui.selectable_label(false, &group.name);
+                    response.context_menu(|ui| {
+                        let is_visible = ui_state.visible_interval_group == Some((project.id, group.id));
+                        if ui.button(if is_visible { "Hide in Scene" } else { "Toggle in Scene" }).clicked() {
+                            if is_visible {
+                                ui_state.visible_interval_group = None;
+                            } else {
+                                ui_state.visible_interval_group = Some((project.id, group.id));
+                            }
+                            ui.close_menu();
+                        }
+                        if ui.button("Preview").clicked() {
+                            // TODO: Preview functionality
+                            ui.close_menu();
+                        }
+                        if ui.button("Edit").clicked() {
+                            ui_state.interval_group_editor = Some(IntervalGroupEditor {
+                                project_id: project.id,
+                                group_id: Some(group.id),
+                                name: group.name.clone(),
+                                custom_columns: group.custom_columns.clone(),
+                                open: true,
+                                color_column: group.visualization.color_column.clone(),
+                                min_value: group.visualization.min_value,
+                                max_value: group.visualization.max_value,
+                                opacity: group.visualization.opacity,
+                                thickness: group.visualization.thickness,
+                            });
+                            ui.close_menu();
+                        }
+                        if ui.button("Delete").clicked() {
+                            // TODO: Delete functionality
+                            ui.close_menu();
+                        }
+                        if ui.button("Export").clicked() {
+                            // TODO: Export functionality
+                            ui.close_menu();
+                        }
+                    });
+                }
+            });
+        }
+    }
 }
 
 fn data_group_entry(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -3849,6 +3907,11 @@ fn data_group_section(
                             name: String::new(),
                             custom_columns: Vec::new(),
                             open: true,
+                            color_column: None,
+                            min_value: None,
+                            max_value: None,
+                            opacity: 0.8,
+                            thickness: 1.0,
                         });
                         ui.close_menu();
                     }
@@ -4283,6 +4346,7 @@ fn interval_group_editor_window(
     let mut should_save = false;
     let mut name_to_save = String::new();
     let mut columns_to_save = Vec::new();
+    let mut viz_to_save: Option<IntervalVisualization> = None;
     
     let mut open = editor.open;
     let mut close_requested = false;
@@ -4319,6 +4383,99 @@ fn interval_group_editor_window(
             }
             
             ui.add_space(12.0);
+            ui.separator();
+            ui.label("Visualization Settings");
+            
+            // Color column selection
+            ui.horizontal(|ui| {
+                ui.label("Color by column:");
+                let mut color_col_options = vec!["None".to_string()];
+                color_col_options.extend(editor.custom_columns.iter().cloned());
+                
+                let selected_idx = editor.color_column.as_ref()
+                    .and_then(|col| color_col_options.iter().position(|c| c == col))
+                    .unwrap_or(0);
+                
+                egui::ComboBox::from_id_source(format!("color_col_{}", project_id))
+                    .selected_text(color_col_options.get(selected_idx).unwrap_or(&"None".to_string()))
+                    .show_ui(ui, |ui| {
+                        for (idx, opt) in color_col_options.iter().enumerate() {
+                            if ui.selectable_label(selected_idx == idx, opt).clicked() {
+                                if idx == 0 {
+                                    editor.color_column = None;
+                                } else {
+                                    editor.color_column = Some(opt.clone());
+                                }
+                            }
+                        }
+                    });
+            });
+            
+            if let Some(ref col_name) = editor.color_column {
+                // Check if column is numeric by looking at existing data
+                let mut is_numeric = false;
+                if let Some(proj) = drilling.projects.iter().find(|p| p.id == project_id) {
+                    if let Some(col_idx) = proj.interval_groups.iter()
+                        .find(|g| g.id == group_id.unwrap_or(0))
+                        .and_then(|g| g.custom_columns.iter().position(|c| c == col_name)) {
+                        // Check if values are numeric
+                        for drillhole in &proj.drillholes {
+                            if let Some(intervals) = drillhole.intervals.get(&group_id.unwrap_or(0)) {
+                                for interval in intervals {
+                                    if let Some(val) = interval.custom_values.get(col_idx) {
+                                        if val.parse::<f32>().is_ok() {
+                                            is_numeric = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if is_numeric {
+                                break;
+                            }
+                        }
+                    }
+                }
+                
+                if is_numeric {
+                    ui.label("Numeric column detected - using gradient coloring");
+                    ui.horizontal(|ui| {
+                        ui.label("Min value (optional):");
+                        let mut min_str = editor.min_value.map(|v| format!("{:.2}", v)).unwrap_or_default();
+                        ui.text_edit_singleline(&mut min_str);
+                        if let Ok(val) = min_str.parse::<f32>() {
+                            editor.min_value = Some(val);
+                        } else if min_str.trim().is_empty() {
+                            editor.min_value = None;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Max value (optional):");
+                        let mut max_str = editor.max_value.map(|v| format!("{:.2}", v)).unwrap_or_default();
+                        ui.text_edit_singleline(&mut max_str);
+                        if let Ok(val) = max_str.parse::<f32>() {
+                            editor.max_value = Some(val);
+                        } else if max_str.trim().is_empty() {
+                            editor.max_value = None;
+                        }
+                    });
+                } else {
+                    ui.label("Category column - using discrete colors");
+                }
+            }
+            
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Opacity:");
+                ui.add(egui::Slider::new(&mut editor.opacity, 0.0..=1.0));
+            });
+            
+            ui.horizontal(|ui| {
+                ui.label("Thickness multiplier:");
+                ui.add(egui::Slider::new(&mut editor.thickness, 0.1..=3.0));
+            });
+            
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() {
                     close_requested = true;
@@ -4327,6 +4484,39 @@ fn interval_group_editor_window(
                     if !editor.name.trim().is_empty() {
                         name_to_save = editor.name.trim().to_string();
                         columns_to_save = editor.custom_columns.clone();
+                        // Prepare visualization settings
+                        let mut viz = IntervalVisualization::default();
+                        viz.color_column = editor.color_column.clone();
+                        viz.min_value = editor.min_value;
+                        viz.max_value = editor.max_value;
+                        viz.opacity = editor.opacity;
+                        viz.thickness = editor.thickness;
+                        // Generate category colors if needed
+                        if let Some(ref col_name) = viz.color_column {
+                            if let Some(proj) = drilling.projects.iter().find(|p| p.id == project_id) {
+                                if let Some(col_idx) = proj.interval_groups.iter()
+                                    .find(|g| g.id == group_id.unwrap_or(0))
+                                    .and_then(|g| g.custom_columns.iter().position(|c| c == col_name)) {
+                                    let mut categories = std::collections::HashSet::new();
+                                    for drillhole in &proj.drillholes {
+                                        if let Some(intervals) = drillhole.intervals.get(&group_id.unwrap_or(0)) {
+                                            for interval in intervals {
+                                                if let Some(val) = interval.custom_values.get(col_idx) {
+                                                    if !val.trim().is_empty() && val.parse::<f32>().is_err() {
+                                                        categories.insert(val.clone());
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !categories.is_empty() {
+                                        let category_vec: Vec<String> = categories.into_iter().collect();
+                                        viz.category_colors = generate_category_colors(&category_vec);
+                                    }
+                                }
+                            }
+                        }
+                        viz_to_save = Some(viz);
                         should_save = true;
                         close_requested = true;
                     }
@@ -4353,6 +4543,9 @@ fn interval_group_editor_window(
                 if let Some(group) = project.interval_groups.iter_mut().find(|g| g.id == existing_id) {
                     group.name = name_to_save;
                     group.custom_columns = columns_to_save;
+                    if let Some(viz) = viz_to_save {
+                        group.visualization = viz;
+                    }
                 }
             } else if let Some(id) = new_id {
                 // Add new
@@ -4360,6 +4553,7 @@ fn interval_group_editor_window(
                     id,
                     name: name_to_save,
                     custom_columns: columns_to_save,
+                    visualization: viz_to_save.unwrap_or_default(),
                 });
             }
             drilling.dirty = true;
@@ -4371,6 +4565,79 @@ fn interval_group_editor_window(
     if open {
         ui_state.interval_group_editor = Some(editor);
     }
+}
+
+// Turbo color palette: converts value in [0, 1] to RGB
+fn turbo_color(t: f32) -> [f32; 3] {
+    let t = t.clamp(0.0, 1.0);
+    // Turbo colormap approximation (simplified version)
+    // Based on: https://ai.googleblog.com/2019/08/turbo-improved-rainbow-colormap-for.html
+    let r = if t < 0.25 {
+        let x = t * 4.0;
+        0.0 + x * 0.0
+    } else if t < 0.5 {
+        let x = (t - 0.25) * 4.0;
+        0.0 + x * 0.0
+    } else if t < 0.75 {
+        let x = (t - 0.5) * 4.0;
+        0.0 + x * 0.0
+    } else {
+        let x = (t - 0.75) * 4.0;
+        0.0 + x * 1.0
+    };
+    
+    // Simplified turbo approximation - using a more accurate version
+    let r = (34.61 + t * (1172.33 - t * (10793.56 - t * (33300.12 - t * (38394.49 - t * 14825.05))))) / 255.0;
+    let g = (23.31 + t * (557.33 + t * (1225.33 - t * (6034.15 - t * (10236.66 - t * 4332.06))))) / 255.0;
+    let b = (27.2 + t * (3211.1 - t * (15327.97 - t * (27814.12 - t * (22569.18 - t * 6838.66))))) / 255.0;
+    
+    [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)]
+}
+
+// Generate category colors automatically
+fn generate_category_colors(categories: &[String]) -> std::collections::HashMap<String, [f32; 4]> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    
+    let mut color_map = std::collections::HashMap::new();
+    let mut sorted_categories = categories.to_vec();
+    sorted_categories.sort();
+    
+    // Use a color palette with good distinction
+    let base_colors: &[[f32; 3]] = &[
+        [0.9, 0.1, 0.1], // Red
+        [0.1, 0.9, 0.1], // Green
+        [0.1, 0.1, 0.9], // Blue
+        [0.9, 0.9, 0.1], // Yellow
+        [0.9, 0.1, 0.9], // Magenta
+        [0.1, 0.9, 0.9], // Cyan
+        [1.0, 0.5, 0.0], // Orange
+        [0.5, 0.0, 1.0], // Purple
+        [0.0, 0.5, 1.0], // Light Blue
+        [1.0, 0.0, 0.5], // Pink
+        [0.5, 1.0, 0.0], // Lime
+        [0.0, 1.0, 0.5], // Spring Green
+    ];
+    
+    for (idx, category) in sorted_categories.iter().enumerate() {
+        let color_idx = idx % base_colors.len();
+        let base_color = base_colors[color_idx];
+        // Add some variation based on hash for more categories
+        let mut hasher = DefaultHasher::new();
+        category.hash(&mut hasher);
+        let hash = hasher.finish();
+        let variation = ((hash % 100) as f32 / 100.0) * 0.2 - 0.1; // -0.1 to 0.1
+        
+        let color = [
+            (base_color[0] + variation).clamp(0.0, 1.0),
+            (base_color[1] + variation).clamp(0.0, 1.0),
+            (base_color[2] + variation).clamp(0.0, 1.0),
+            1.0,
+        ];
+        color_map.insert(category.clone(), color);
+    }
+    
+    color_map
 }
 
 fn rig_display_name(project: &DrillingProject, rig_id: Option<u64>) -> String {
@@ -6129,6 +6396,7 @@ fn update_drillhole_scene(
     session: Res<ProjectSession>,
     drilling: Res<DrillingWorkspace>,
     preview: Res<DrillholePreview>,
+    ui_state: Res<DrillholeUiState>,
     scene_layers: Res<SceneLayers>,
     mut scene_state: ResMut<WorkspaceSceneState>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -6164,6 +6432,7 @@ fn update_drillhole_scene(
             &mut scene_state,
             drill_root,
             &drilling,
+            &ui_state,
             &mut meshes,
             &mut materials,
             layer_visible,
@@ -6239,6 +6508,7 @@ fn rebuild_drillhole_projects(
     scene_state: &mut WorkspaceSceneState,
     drill_root: Entity,
     drilling: &DrillingWorkspace,
+    ui_state: &DrillholeUiState,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     visible: bool,
@@ -6266,6 +6536,12 @@ fn rebuild_drillhole_projects(
             .set_parent(drill_root)
             .id();
 
+        // Check if there's a visible interval group for this project
+        let visible_interval_group = ui_state.visible_interval_group
+            .filter(|(pid, _)| *pid == project.id)
+            .map(|(_, gid)| gid)
+            .and_then(|gid| project.interval_groups.iter().find(|g| g.id == gid));
+
         let mut drillhole_map = HashMap::new();
         for drillhole in &project.drillholes {
             // Get rig info if assigned
@@ -6273,7 +6549,7 @@ fn rebuild_drillhole_projects(
                 project.rigs.iter().find(|r| r.id == rig_id)
             });
             
-            let (render_instance, position) = spawn_drillhole_instance(
+            let (mut render_instance, position) = spawn_drillhole_instance(
                 commands,
                 project_root,
                 meshes,
@@ -6282,6 +6558,25 @@ fn rebuild_drillhole_projects(
                 &style,
                 rig,
             );
+            
+            // Add interval segments if interval group is visible
+            if let Some(interval_group) = visible_interval_group {
+                if let Some(intervals) = drillhole.intervals.get(&interval_group.id) {
+                    let segments = spawn_interval_segments(
+                        commands,
+                        project_root,
+                        meshes,
+                        materials,
+                        drillhole,
+                        intervals,
+                        interval_group,
+                        &style,
+                        rig,
+                    );
+                    render_instance.interval_segments = segments;
+                }
+            }
+            
             drillhole_map.insert(drillhole.id, render_instance);
             scene_state
                 .drillhole_positions
@@ -6656,7 +6951,268 @@ fn spawn_drillhole_instance(
         (None, None)
     };
 
-    (DrillholeRenderInstance { point, trace, rig_prism, rig_mast, site_boundary, mud_pit_boundary }, start)
+    (
+        DrillholeRenderInstance {
+            point,
+            trace,
+            rig_prism,
+            rig_mast,
+            site_boundary,
+            mud_pit_boundary,
+            interval_segments: Vec::new(),
+        },
+        start,
+    )
+}
+
+// Spawn interval visualization segments
+fn spawn_interval_segments(
+    commands: &mut Commands,
+    parent: Entity,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    drillhole: &Drillhole,
+    intervals: &[IntervalRecord],
+    interval_group: &IntervalGroup,
+    style: &DrillholeVisualStyle,
+    rig: Option<&Rig>,
+) -> Vec<Entity> {
+    let mut segment_entities = Vec::new();
+    
+    if intervals.is_empty() || interval_group.visualization.color_column.is_none() {
+        return segment_entities;
+    }
+    
+    // Get color column index
+    let color_col_idx = interval_group.visualization.color_column.as_ref()
+        .and_then(|col| interval_group.custom_columns.iter().position(|c| c == col));
+    
+    if color_col_idx.is_none() {
+        return segment_entities;
+    }
+    let color_col_idx = color_col_idx.unwrap();
+    
+    // Calculate drillhole start position (same as in spawn_drillhole_instance)
+    let collar_pos = Vec3::new(
+        drillhole.collar.easting,
+        drillhole.collar.elevation,
+        drillhole.collar.northing,
+    );
+    let start = if let Some(rig) = rig {
+        if let (Some(rig_length), Some(_rig_width), Some(_rig_height)) = (rig.length, rig.width, rig.height) {
+            let azimuth_rad = drillhole.azimuth_deg.to_radians();
+            let horizontal_dir = Vec3::new(azimuth_rad.sin(), 0.0, azimuth_rad.cos());
+            collar_pos + horizontal_dir * (rig_length * 0.5)
+        } else {
+            collar_pos
+        }
+    } else {
+        collar_pos
+    };
+    
+    // Calculate 3D positions along drillhole trace
+    // Use survey data if available, otherwise use planned azimuth/dip
+    let mut depth_positions = Vec::new();
+    if !drillhole.survey_points.is_empty() {
+        // Use survey data
+        let mut sorted_surveys = drillhole.survey_points.clone();
+        sorted_surveys.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap());
+        
+        let mut survey_segments = Vec::new();
+        if sorted_surveys.first().map(|s| s.depth).unwrap_or(0.0) > 0.001 {
+            survey_segments.push(SurveyPoint {
+                depth: 0.0,
+                azimuth_deg: drillhole.azimuth_deg,
+                dip_deg: drillhole.dip_deg,
+            });
+        }
+        survey_segments.extend(sorted_surveys);
+        
+        let max_depth = survey_segments.iter().map(|s| s.depth).fold(0.0, f32::max);
+        if max_depth < drillhole.planned_depth - 0.001 {
+            survey_segments.push(SurveyPoint {
+                depth: drillhole.planned_depth,
+                azimuth_deg: survey_segments.last().map(|s| s.azimuth_deg).unwrap_or(drillhole.azimuth_deg),
+                dip_deg: survey_segments.last().map(|s| s.dip_deg).unwrap_or(drillhole.dip_deg),
+            });
+        }
+        
+        let mut current_pos = start;
+        depth_positions.push((0.0, current_pos));
+        
+        for i in 0..survey_segments.len() - 1 {
+            let from = &survey_segments[i];
+            let to = &survey_segments[i + 1];
+            let segment_dir = drillhole_direction(from.azimuth_deg, from.dip_deg);
+            let segment_length = to.depth - from.depth;
+            current_pos = current_pos + segment_dir * segment_length;
+            depth_positions.push((to.depth, current_pos));
+        }
+    } else {
+        // Use planned azimuth/dip
+        let direction = drillhole_direction(drillhole.azimuth_deg, drillhole.dip_deg);
+        depth_positions.push((0.0, start));
+        depth_positions.push((drillhole.planned_depth, start + direction * drillhole.planned_depth));
+    }
+    
+    // Determine min/max for numeric columns
+    let (min_val, max_val) = if let Some(ref col_name) = interval_group.visualization.color_column {
+        // Check if numeric
+        let mut numeric_values = Vec::new();
+        for interval in intervals {
+            if let Some(val_str) = interval.custom_values.get(color_col_idx) {
+                if let Ok(val) = val_str.parse::<f32>() {
+                    numeric_values.push(val);
+                }
+            }
+        }
+        
+        if !numeric_values.is_empty() {
+            let min = interval_group.visualization.min_value
+                .unwrap_or_else(|| numeric_values.iter().fold(f32::INFINITY, |a, &b| a.min(b)));
+            let max = interval_group.visualization.max_value
+                .unwrap_or_else(|| numeric_values.iter().fold(f32::NEG_INFINITY, |a, &b| a.max(b)));
+            (Some(min), Some(max))
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+    
+    // Sort intervals by depth
+    let mut sorted_intervals = intervals.to_vec();
+    sorted_intervals.sort_by(|a, b| a.from.partial_cmp(&b.from).unwrap());
+    
+    let trace_radius = style.trace_radius.clamp(0.02, 2.0);
+    let segment_radius = trace_radius * interval_group.visualization.thickness;
+    
+    // Create segments for each interval
+    for interval in sorted_intervals {
+        // Find positions for from and to depths
+        let from_pos = find_position_at_depth(&depth_positions, interval.from);
+        let to_pos = find_position_at_depth(&depth_positions, interval.to);
+        
+        let segment_vec = to_pos - from_pos;
+        let segment_length = segment_vec.length();
+        
+        if segment_length < 0.001 {
+            continue;
+        }
+        
+        let segment_dir = segment_vec / segment_length;
+        let segment_mid = from_pos + segment_vec * 0.5;
+        
+        // Determine color
+        let color = if let Some(val_str) = interval.custom_values.get(color_col_idx) {
+            if let (Some(min), Some(max)) = (min_val, max_val) {
+                // Numeric - use turbo gradient
+                if let Ok(val) = val_str.parse::<f32>() {
+                    let t = if max > min {
+                        ((val - min) / (max - min)).clamp(0.0, 1.0)
+                    } else {
+                        0.5
+                    };
+                    let [r, g, b] = turbo_color(t);
+                    Color::srgba(r, g, b, interval_group.visualization.opacity)
+                } else {
+                    Color::srgba(0.5, 0.5, 0.5, interval_group.visualization.opacity)
+                }
+            } else {
+                // Category - use category color
+                interval_group.visualization.category_colors
+                    .get(val_str)
+                    .map(|&[r, g, b, a]| Color::srgba(r, g, b, a * interval_group.visualization.opacity))
+                    .unwrap_or_else(|| Color::srgba(0.5, 0.5, 0.5, interval_group.visualization.opacity))
+            }
+        } else {
+            Color::srgba(0.5, 0.5, 0.5, interval_group.visualization.opacity)
+        };
+        
+        let rotation = if segment_dir.length_squared() > f32::EPSILON {
+            Quat::from_rotation_arc(Vec3::Y, segment_dir)
+        } else {
+            Quat::IDENTITY
+        };
+        
+        let segment_mesh = if style.use_cylinder {
+            meshes.add(Mesh::from(Cylinder::new(segment_radius, segment_length)))
+        } else {
+            meshes.add(Mesh::from(Cuboid::new(
+                segment_radius * 2.0,
+                segment_length,
+                segment_radius * 2.0,
+            )))
+        };
+        
+        let material_handle = materials.add(StandardMaterial {
+            base_color: color,
+            alpha_mode: if interval_group.visualization.opacity < 0.999 {
+                AlphaMode::Blend
+            } else {
+                AlphaMode::Opaque
+            },
+            ..default()
+        });
+        
+        let segment_entity = commands
+            .spawn((
+                Name::new(format!("{} Interval Segment {}-{}", drillhole.name, interval.from, interval.to)),
+                PbrBundle {
+                    mesh: segment_mesh,
+                    material: material_handle,
+                    transform: Transform {
+                        translation: segment_mid,
+                        rotation,
+                        scale: Vec3::ONE,
+                    },
+                    visibility: Visibility::Visible,
+                    ..default()
+                },
+            ))
+            .set_parent(parent)
+            .id();
+        
+        segment_entities.push(segment_entity);
+    }
+    
+    segment_entities
+}
+
+// Helper function to find 3D position at a given depth along drillhole trace
+fn find_position_at_depth(depth_positions: &[(f32, Vec3)], depth: f32) -> Vec3 {
+    if depth_positions.is_empty() {
+        return Vec3::ZERO;
+    }
+    
+    // Find the two depth positions that bracket the target depth
+    for i in 0..depth_positions.len() - 1 {
+        let (from_depth, from_pos) = depth_positions[i];
+        let (to_depth, to_pos) = depth_positions[i + 1];
+        
+        if depth >= from_depth && depth <= to_depth {
+            // Interpolate between from_pos and to_pos
+            let t = if to_depth > from_depth {
+                (depth - from_depth) / (to_depth - from_depth)
+            } else {
+                0.0
+            };
+            return from_pos.lerp(to_pos, t);
+        }
+    }
+    
+    // If depth is beyond the last position, extrapolate
+    if let Some(&(last_depth, last_pos)) = depth_positions.last() {
+        if depth > last_depth && depth_positions.len() >= 2 {
+            let (prev_depth, prev_pos) = depth_positions[depth_positions.len() - 2];
+            let dir = (last_pos - prev_pos).normalize();
+            let extra_depth = depth - last_depth;
+            return last_pos + dir * extra_depth;
+        }
+        return last_pos;
+    }
+    
+    depth_positions[0].1
 }
 
 fn update_drillhole_preview_entities(

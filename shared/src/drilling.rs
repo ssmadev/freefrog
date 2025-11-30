@@ -19,6 +19,36 @@ pub struct IntervalGroup {
     pub name: String,
     /// Custom column names (besides Hole_ID, From, To which are fixed)
     pub custom_columns: Vec<String>,
+    /// Visualization settings
+    #[serde(default)]
+    pub visualization: IntervalVisualization,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IntervalVisualization {
+    /// Column name to use for coloring (None = no visualization)
+    pub color_column: Option<String>,
+    /// For numeric columns: optional min value (None = auto-detect)
+    pub min_value: Option<f32>,
+    /// For numeric columns: optional max value (None = auto-detect)
+    pub max_value: Option<f32>,
+    /// Segment opacity (0.0 - 1.0)
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    /// Segment thickness multiplier (1.0 = same as trace)
+    #[serde(default = "default_thickness")]
+    pub thickness: f32,
+    /// Color mapping for string/category columns (category_name -> [r, g, b, a])
+    #[serde(default)]
+    pub category_colors: std::collections::HashMap<String, [f32; 4]>,
+}
+
+fn default_opacity() -> f32 {
+    0.8
+}
+
+fn default_thickness() -> f32 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
