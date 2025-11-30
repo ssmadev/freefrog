@@ -2746,16 +2746,17 @@ fn sync_workspace_scene(
         commands.insert_resource(LicenseOutline {
             points: outline_points,
         });
-
-        // Only align camera on project change or first load, not every frame
-        if project_changed || is_first_load {
-            if let Some((mut transform, mut controller)) = controller_query.iter_mut().next() {
-                align_camera_to_bounds(
-                    &mut transform,
-                    &mut controller,
-                    &project.metadata.license.bounds,
-                );
-            }
+    }
+    
+    // Always align camera on project change or first load, even if outline is empty
+    // This ensures camera controller is properly synchronized with transform
+    if project_changed || is_first_load {
+        if let Some((mut transform, mut controller)) = controller_query.iter_mut().next() {
+            align_camera_to_bounds(
+                &mut transform,
+                &mut controller,
+                &project.metadata.license.bounds,
+            );
         }
     }
 
