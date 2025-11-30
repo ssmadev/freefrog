@@ -4012,17 +4012,28 @@ fn export_drilling_project(
     let mut collar_csv = Vec::new();
     {
         let mut writer = Writer::from_writer(&mut collar_csv);
-        writer.write_record(&["HOLE_ID", "X", "Y", "Z", "ELEV"])
+        writer.write_record(&["HOLE_ID", "X", "Y", "Z", "ELEV", "AZIMUTH_deg", "DIP_deg", "DEPTH_m", "RIG", "STATUS"])
             .map_err(|e| format!("Failed to write collar header: {e}"))?;
         
         for drillhole in &project.drillholes {
             let collar = &drillhole.collar;
+            let rig_name = drillhole.rig_id
+                .and_then(|rig_id| project.rigs.iter().find(|r| r.id == rig_id))
+                .map(|rig| rig.rig_id.as_str())
+                .unwrap_or("");
+            let status = drillhole.status.label();
+            
             writer.write_record(&[
                 &drillhole.name,
                 &format!("{:.6}", collar.easting as f64),
                 &format!("{:.6}", collar.northing as f64),
                 &format!("{:.6}", collar.elevation as f64),
                 &format!("{:.6}", collar.elevation as f64),
+                &format!("{:.6}", drillhole.azimuth_deg as f64),
+                &format!("{:.6}", drillhole.dip_deg as f64),
+                &format!("{:.6}", drillhole.planned_depth as f64),
+                rig_name,
+                status,
             ]).map_err(|e| format!("Failed to write collar record: {e}"))?;
         }
         writer.flush().map_err(|e| format!("Failed to flush collar CSV: {e}"))?;
