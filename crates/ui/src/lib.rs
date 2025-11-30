@@ -67,7 +67,7 @@ use shared::{
     drain_progress_logs,
     drilling::{
         CollarLocation, Drillhole, DrillholeStatus, DrillingCrew, DrillingProject, Rig,
-        ShiftLength, ShiftPlan, ShiftSlot, MudPumpPosition, SurveyPoint,
+        ShiftLength, ShiftPlan, ShiftSlot, MudPumpPosition, SurveyPoint, IntervalGroup, IntervalRecord,
     },
     take_earthdata_login_prompt, FreeFrogError,
 };
@@ -380,6 +380,7 @@ struct DrillingWorkspace {
     next_drillhole_id: u64,
     next_rig_id: u64,
     next_crew_id: u64,
+    next_interval_group_id: u64,
     version: u64,
     dirty: bool,
 }
@@ -394,6 +395,7 @@ impl Default for DrillingWorkspace {
             next_drillhole_id: 1,
             next_rig_id: 1,
             next_crew_id: 1,
+            next_interval_group_id: 1,
             version: 1,
             dirty: false,
         }
@@ -441,6 +443,12 @@ impl DrillingWorkspace {
     fn next_crew_id(&mut self) -> u64 {
         let id = self.next_crew_id;
         self.next_crew_id += 1;
+        id
+    }
+    
+    fn next_interval_group_id(&mut self) -> u64 {
+        let id = self.next_interval_group_id;
+        self.next_interval_group_id += 1;
         id
     }
 
@@ -618,6 +626,17 @@ struct DrillholeUiState {
     style_editor: Option<DrillholeStyleEditor>,
     open_data_tables: HashSet<TableWindowKey>,
     setup_coords_window: Option<SetupCoordsWindow>,
+    interval_group_editor: Option<IntervalGroupEditor>,
+    visible_interval_group: Option<(u64, u64)>, // (project_id, group_id)
+}
+
+#[derive(Clone)]
+struct IntervalGroupEditor {
+    project_id: u64,
+    group_id: Option<u64>, // None for new, Some(id) for edit
+    name: String,
+    custom_columns: Vec<String>,
+    open: bool,
 }
 
 #[derive(Clone)]
@@ -899,6 +918,8 @@ impl Default for DrillholeUiState {
             style_editor: None,
             open_data_tables: HashSet::new(),
             setup_coords_window: None,
+            interval_group_editor: None,
+            visible_interval_group: None,
         }
     }
 }
@@ -2556,6 +2577,7 @@ fn workspace_ui(
 
     drillhole_style_window(ctx, &mut drilling, &mut scene_layers, &mut drill_ui);
     setup_coords_window(ctx, &mut drilling, &mut drill_ui);
+    interval_group_editor_window(ctx, &mut drilling, &mut drill_ui);
     
     // Render data group windows separately to avoid borrowing conflicts
     let open_windows: Vec<TableWindowKey> = drill_ui.open_data_tables.iter().copied().collect();
@@ -2580,7 +2602,9 @@ fn workspace_ui(
                             }
                         }
                         DataTableKind::Interval => {
-                            ui.label("No interval data yet for this project.");
+                            if draw_interval_table(ui, project) {
+                                needs_dirty_flag = true;
+                            }
                         }
                         DataTableKind::Point => {
                             ui.label("No point data yet for this project.");
@@ -3138,19 +3162,6 @@ fn render_scene_tree(
 
                         if ui.small_button("Delete").clicked() {
                             remove_project = Some(project_id);
-                        }
-
-                        if ui.small_button("Export").clicked() {
-                            if let Some(project) = drilling.projects.iter().find(|p| p.id == project_id) {
-                                match export_drilling_project(project, session) {
-                                    Ok(path) => {
-                                        session.status = Some(format!("Exported to: {}", path.display()));
-                                    }
-                                    Err(err) => {
-                                        session.status = Some(format!("Export failed: {err}"));
-                                    }
-                                }
-                            }
                         }
                     });
 
@@ -3754,7 +3765,7 @@ fn setup_coords_window(
 
 fn draw_data_group_tables(
     ui: &mut egui::Ui,
-    drilling: &DrillingWorkspace,
+    drilling: &mut DrillingWorkspace,
     ui_state: &mut DrillholeUiState,
 ) {
     if drilling.projects.is_empty() {
@@ -3802,7 +3813,7 @@ fn data_group_entry(ui: &mut egui::Ui, label: &str) -> egui::Response {
 
 fn data_group_section(
     ui: &mut egui::Ui,
-    drilling: &DrillingWorkspace,
+    drilling: &mut DrillingWorkspace,
     ui_state: &mut DrillholeUiState,
     kind: DataTableKind,
     title: &str,
@@ -3810,7 +3821,7 @@ fn data_group_section(
     ui.add_space(6.0);
     ui.strong(title);
     ui.indent(title, |ui| {
-        for project in &drilling.projects {
+        for project in &mut drilling.projects {
             let drillhole_count = project.drillholes.len();
             let label = match kind {
                 DataTableKind::Collar => {
@@ -3820,10 +3831,32 @@ fn data_group_section(
                 DataTableKind::Interval => format!("{} – intervals", project.name),
                 DataTableKind::Point => format!("{} – points", project.name),
             };
-            if data_group_entry(ui, &label).clicked() {
+            let response = data_group_entry(ui, &label);
+            if response.clicked() {
                 ui_state
                     .open_data_tables
                     .insert(TableWindowKey::new(project.id, kind));
+            }
+            
+            // Add context menu for Interval tables
+            if kind == DataTableKind::Interval {
+                response.context_menu(|ui| {
+                    if ui.button("Add Interval Group").clicked() {
+                        // Open interval group creation dialog
+                        ui_state.interval_group_editor = Some(IntervalGroupEditor {
+                            project_id: project.id,
+                            group_id: None,
+                            name: String::new(),
+                            custom_columns: Vec::new(),
+                            open: true,
+                        });
+                        ui.close_menu();
+                    }
+                    if ui.button("Import").clicked() {
+                        // TODO: Import functionality
+                        ui.close_menu();
+                    }
+                });
             }
         }
     });
@@ -4068,6 +4101,276 @@ fn draw_survey_table(
             }
         });
     dirty
+}
+
+fn draw_interval_table(
+    ui: &mut egui::Ui,
+    project: &mut DrillingProject,
+) -> bool {
+    let mut dirty = false;
+    
+    if project.interval_groups.is_empty() {
+        ui.label("No interval groups defined yet. Right-click on the project name in 'Interval tables' to add one.");
+        return dirty;
+    }
+    
+    // Show interval groups
+    let combo_id = format!("interval_group_select_{}", project.id);
+    let mut selected_group_id = ui.data(|d| d.get_temp::<Option<u64>>(egui::Id::new(&combo_id))).flatten();
+    
+    ui.horizontal(|ui| {
+        ui.label("Select interval group:");
+        
+        let selected_text = selected_group_id
+            .and_then(|id| project.interval_groups.iter().find(|g| g.id == id))
+            .map(|g| g.name.as_str())
+            .unwrap_or("Select...");
+        
+        egui::ComboBox::from_id_source(&combo_id)
+            .selected_text(selected_text)
+            .show_ui(ui, |ui| {
+                for group in &project.interval_groups {
+                    let is_selected = selected_group_id == Some(group.id);
+                    if ui.selectable_label(is_selected, &group.name).clicked() {
+                        selected_group_id = Some(group.id);
+                    }
+                }
+            });
+    });
+    
+    // Store the selection
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(&combo_id), selected_group_id));
+    
+    ui.separator();
+    
+    if let Some(group_id) = selected_group_id {
+        if let Some(group) = project.interval_groups.iter().find(|g| g.id == group_id) {
+            ui.label(format!("Interval Group: {}", group.name));
+            ui.label(format!("Columns: Hole_ID, From, To, {}", group.custom_columns.join(", ")));
+            ui.separator();
+            
+            // Show interval data for each drillhole
+            egui::ScrollArea::both()
+                .id_source(format!("interval_table_scroll_{}_{}", project.id, group_id))
+                .show(ui, |ui| {
+                    for drillhole in &mut project.drillholes {
+                        ui.collapsing(format!("{} - Intervals", drillhole.name), |ui| {
+                            let intervals = drillhole.intervals.entry(group_id).or_insert_with(Vec::new);
+                            
+                            // Display intervals in a grid
+                            egui::Grid::new(format!("intervals_grid_{}_{}_{}", project.id, group_id, drillhole.id))
+                                .striped(true)
+                                .min_col_width(80.0)
+                                .num_columns(3 + group.custom_columns.len())
+                                .show(ui, |ui| {
+                                    // Header
+                                    ui.strong("From");
+                                    ui.strong("To");
+                                    for col in &group.custom_columns {
+                                        ui.strong(col);
+                                    }
+                                    ui.strong("");
+                                    ui.end_row();
+                                    
+                                    let mut to_remove = None;
+                                    for (idx, interval) in intervals.iter_mut().enumerate() {
+                                        let mut from_str = format!("{:.2}", interval.from);
+                                        let mut to_str = format!("{:.2}", interval.to);
+                                        
+                                        let edit_id = format!("interval_edit_{}_{}_{}_{}", project.id, group_id, drillhole.id, idx);
+                                        let is_editing = ui.data(|d| d.get_temp::<bool>(egui::Id::new(&edit_id)).unwrap_or(false));
+                                        
+                                        if is_editing {
+                                            if ui.add(egui::TextEdit::singleline(&mut from_str)
+                                                .desired_width(60.0)).changed() {
+                                                if let Ok(new_from) = from_str.parse::<f32>() {
+                                                    interval.from = new_from;
+                                                    dirty = true;
+                                                }
+                                            }
+                                            
+                                            if ui.add(egui::TextEdit::singleline(&mut to_str)
+                                                .desired_width(60.0)).changed() {
+                                                if let Ok(new_to) = to_str.parse::<f32>() {
+                                                    interval.to = new_to;
+                                                    dirty = true;
+                                                }
+                                            }
+                                            
+                                            for col_idx in 0..group.custom_columns.len() {
+                                                if col_idx < interval.custom_values.len() {
+                                                    let mut val = interval.custom_values[col_idx].clone();
+                                                    if ui.add(egui::TextEdit::singleline(&mut val)
+                                                        .desired_width(80.0)).changed() {
+                                                        interval.custom_values[col_idx] = val;
+                                                        dirty = true;
+                                                    }
+                                                } else {
+                                                    interval.custom_values.push(String::new());
+                                                }
+                                            }
+                                            
+                                            if ui.small_button("Done").clicked() {
+                                                ui.data_mut(|d| d.insert_temp(egui::Id::new(&edit_id), false));
+                                            }
+                                        } else {
+                                            ui.label(format!("{:.2}", interval.from));
+                                            ui.label(format!("{:.2}", interval.to));
+                                            for col_idx in 0..group.custom_columns.len() {
+                                                let val = interval.custom_values.get(col_idx)
+                                                    .map(|s| s.as_str())
+                                                    .unwrap_or("");
+                                                ui.label(val);
+                                            }
+                                            
+                                            if ui.small_button("Edit").clicked() {
+                                                ui.data_mut(|d| d.insert_temp(egui::Id::new(&edit_id), true));
+                                            }
+                                        }
+                                        
+                                        if ui.small_button("Delete").clicked() {
+                                            to_remove = Some(idx);
+                                        }
+                                        ui.end_row();
+                                    }
+                                    
+                                    if let Some(idx) = to_remove {
+                                        intervals.remove(idx);
+                                        dirty = true;
+                                    }
+                                });
+                            
+                            ui.separator();
+                            if ui.button("Add Interval").clicked() {
+                                intervals.push(IntervalRecord {
+                                    hole_id: drillhole.name.clone(),
+                                    from: 0.0,
+                                    to: 10.0,
+                                    custom_values: vec![String::new(); group.custom_columns.len()],
+                                });
+                                dirty = true;
+                            }
+                        });
+                    }
+                });
+        }
+    }
+    
+    dirty
+}
+
+fn interval_group_editor_window(
+    ctx: &egui::Context,
+    drilling: &mut DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+) {
+    let Some(mut editor) = ui_state.interval_group_editor.take() else {
+        return;
+    };
+    
+    if !editor.open {
+        return;
+    }
+    
+    let title = if editor.group_id.is_some() {
+        "Edit Interval Group"
+    } else {
+        "Add Interval Group"
+    };
+    
+    let project_id = editor.project_id;
+    let group_id = editor.group_id;
+    let mut should_save = false;
+    let mut name_to_save = String::new();
+    let mut columns_to_save = Vec::new();
+    
+    let mut open = editor.open;
+    let mut close_requested = false;
+    
+    egui::Window::new(title)
+        .open(&mut open)
+        .default_width(500.0)
+        .show(ctx, |ui| {
+            ui.label("Group name:");
+            ui.text_edit_singleline(&mut editor.name);
+            
+            ui.add_space(8.0);
+            ui.label("Custom columns (besides Hole_ID, From, To):");
+            ui.horizontal(|ui| {
+                let mut new_col = String::new();
+                ui.text_edit_singleline(&mut new_col);
+                if ui.button("Add Column").clicked() && !new_col.trim().is_empty() {
+                    editor.custom_columns.push(new_col.trim().to_string());
+                }
+            });
+            
+            ui.add_space(4.0);
+            let mut to_remove = None;
+            for (idx, col) in editor.custom_columns.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(col);
+                    if ui.small_button("Remove").clicked() {
+                        to_remove = Some(idx);
+                    }
+                });
+            }
+            if let Some(idx) = to_remove {
+                editor.custom_columns.remove(idx);
+            }
+            
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() {
+                    close_requested = true;
+                }
+                if ui.button(if group_id.is_some() { "Save" } else { "Add" }).clicked() {
+                    if !editor.name.trim().is_empty() {
+                        name_to_save = editor.name.trim().to_string();
+                        columns_to_save = editor.custom_columns.clone();
+                        should_save = true;
+                        close_requested = true;
+                    }
+                }
+            });
+        });
+    
+    if close_requested {
+        open = false;
+    }
+    
+    // Save outside the window closure to avoid borrowing conflicts
+    if should_save {
+        // Get new_id before borrowing projects
+        let new_id = if group_id.is_none() {
+            Some(drilling.next_interval_group_id())
+        } else {
+            None
+        };
+        
+        if let Some(project) = drilling.projects.iter_mut().find(|p| p.id == project_id) {
+            if let Some(existing_id) = group_id {
+                // Edit existing
+                if let Some(group) = project.interval_groups.iter_mut().find(|g| g.id == existing_id) {
+                    group.name = name_to_save;
+                    group.custom_columns = columns_to_save;
+                }
+            } else if let Some(id) = new_id {
+                // Add new
+                project.interval_groups.push(IntervalGroup {
+                    id,
+                    name: name_to_save,
+                    custom_columns: columns_to_save,
+                });
+            }
+            drilling.dirty = true;
+        }
+    }
+    
+    // Update editor state and put it back
+    editor.open = open;
+    if open {
+        ui_state.interval_group_editor = Some(editor);
+    }
 }
 
 fn rig_display_name(project: &DrillingProject, rig_id: Option<u64>) -> String {
@@ -4431,17 +4734,6 @@ fn drillhole_manager_ui(
 
                     if ui.small_button("Delete").clicked() {
                         remove_project = Some(project.id);
-                    }
-
-                    if ui.small_button("Export").clicked() {
-                        match export_drilling_project(project, session) {
-                            Ok(path) => {
-                                session.status = Some(format!("Exported to: {}", path.display()));
-                            }
-                            Err(err) => {
-                                session.status = Some(format!("Export failed: {err}"));
-                            }
-                        }
                     }
                 });
 
@@ -5285,6 +5577,7 @@ fn drillhole_editor_window(
             status: create.status,
             rig_id: create.rig_id,
             crew_ids: create.crew_id.into_iter().collect(),
+            intervals: std::collections::HashMap::new(),
         };
 
         let project = &mut workspace.projects[index];

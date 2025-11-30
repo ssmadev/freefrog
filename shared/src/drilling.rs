@@ -8,6 +8,26 @@ pub struct DrillingProject {
     pub next_sequence: u32,
     pub drillholes: Vec<Drillhole>,
     pub rigs: Vec<Rig>,
+    /// Interval groups (e.g., Lithology, Assay, etc.)
+    #[serde(default)]
+    pub interval_groups: Vec<IntervalGroup>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntervalGroup {
+    pub id: u64,
+    pub name: String,
+    /// Custom column names (besides Hole_ID, From, To which are fixed)
+    pub custom_columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntervalRecord {
+    pub hole_id: String,
+    pub from: f32,
+    pub to: f32,
+    /// Custom column values (in same order as IntervalGroup.custom_columns)
+    pub custom_values: Vec<String>,
 }
 
 impl DrillingProject {
@@ -19,6 +39,7 @@ impl DrillingProject {
             next_sequence: 1,
             drillholes: Vec::new(),
             rigs: Vec::new(),
+            interval_groups: Vec::new(),
         }
     }
 
@@ -60,6 +81,10 @@ pub struct Drillhole {
     /// If empty, uses planned azimuth/dip for straight line
     #[serde(default)]
     pub survey_points: Vec<SurveyPoint>,
+    /// Interval data organized by interval group ID
+    /// Key: interval_group_id, Value: list of interval records
+    #[serde(default)]
+    pub intervals: std::collections::HashMap<u64, Vec<IntervalRecord>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
