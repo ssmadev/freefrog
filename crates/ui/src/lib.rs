@@ -2556,6 +2556,48 @@ fn workspace_ui(
 
     drillhole_style_window(ctx, &mut drilling, &mut scene_layers, &mut drill_ui);
     setup_coords_window(ctx, &mut drilling, &mut drill_ui);
+    
+    // Render data group windows separately to avoid borrowing conflicts
+    let open_windows: Vec<TableWindowKey> = drill_ui.open_data_tables.iter().copied().collect();
+    let mut needs_dirty_flag = false;
+    for key in open_windows {
+        // Find project index first to avoid borrowing issues
+        let project_idx = drilling.projects.iter().position(|p| p.id == key.project_id);
+        if let Some(idx) = project_idx {
+            let mut open = true;
+            let title = format!("{} – {}", drilling.projects[idx].name, table_kind_title(key.kind));
+            egui::Window::new(title)
+                .open(&mut open)
+                .default_width(table_kind_default_width(key.kind))
+                .show(ctx, |ui| {
+                    // Now we can mutably borrow the project
+                    let project = &mut drilling.projects[idx];
+                    match key.kind {
+                        DataTableKind::Collar => draw_collar_table(ui, project),
+                        DataTableKind::Survey => {
+                            if draw_survey_table(ui, project) {
+                                needs_dirty_flag = true;
+                            }
+                        }
+                        DataTableKind::Interval => {
+                            ui.label("No interval data yet for this project.");
+                        }
+                        DataTableKind::Point => {
+                            ui.label("No point data yet for this project.");
+                        }
+                    }
+                });
+            if !open {
+                drill_ui.open_data_tables.remove(&key);
+            }
+        } else {
+            drill_ui.open_data_tables.remove(&key);
+        }
+    }
+    if needs_dirty_flag {
+        drilling.dirty = true;
+    }
+    
     sync_drilling_to_project(&mut session, &drilling);
     autosave_drilling_workspace(&mut session, &mut drilling);
 }
