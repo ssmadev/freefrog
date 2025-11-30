@@ -6035,15 +6035,6 @@ fn spawn_drillhole_instance(
         collar_pos
     };
     
-    let direction_raw = drillhole_direction(drillhole.azimuth_deg, drillhole.dip_deg);
-    let direction = if direction_raw.length_squared() > f32::EPSILON {
-        direction_raw.normalize()
-    } else {
-        Vec3::NEG_Y
-    };
-    let length = drillhole.planned_depth.max(0.5);
-    let mid = start + direction * (length * 0.5);
-
     let trace_radius = style.trace_radius.clamp(0.02, 2.0);
     let collar_radius = (trace_radius * 1.6).clamp(0.04, 3.0);
 
@@ -6095,47 +6086,168 @@ fn spawn_drillhole_instance(
         .set_parent(parent)
         .id();
 
-    let rotation = if direction.length_squared() > f32::EPSILON {
-        Quat::from_rotation_arc(Vec3::Y, direction)
-    } else {
-        Quat::IDENTITY
-    };
-    let trace_mesh = if style.use_cylinder {
-        meshes.add(Mesh::from(Cylinder::new(trace_radius, length)))
-    } else {
-        meshes.add(Mesh::from(Cuboid::new(
-            trace_radius * 2.0,
-            length,
-            trace_radius * 2.0,
-        )))
-    };
-    let trace = commands
-        .spawn((
-            Name::new(format!("{} Trace", drillhole.name)),
-            PbrBundle {
-                mesh: trace_mesh,
-                material: material_handle.clone(),
-                transform: Transform {
-                    translation: mid,
-                    rotation,
-                    scale: Vec3::ONE,
-                },
-                visibility: if style.opacity < 0.999 {
-                    Visibility::Visible
+    // Render trace: use survey data if available, otherwise use planned azimuth/dip
+    let trace = if !drillhole.survey_points.is_empty() {
+        // Use survey data to create segmented trace
+        let mut sorted_surveys = drillhole.survey_points.clone();
+        sorted_surveys.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap());
+        
+        // Ensure we have a point at depth 0
+        let mut survey_segments = Vec::new();
+        if sorted_surveys.first().map(|s| s.depth).unwrap_or(0.0) > 0.001 {
+            survey_segments.push(SurveyPoint {
+                depth: 0.0,
+                azimuth_deg: drillhole.azimuth_deg,
+                dip_deg: drillhole.dip_deg,
+            });
+        }
+        survey_segments.extend(sorted_surveys);
+        
+        // Ensure we have a point at planned depth
+        let max_depth = survey_segments.iter().map(|s| s.depth).fold(0.0, f32::max);
+        if max_depth < drillhole.planned_depth - 0.001 {
+            survey_segments.push(SurveyPoint {
+                depth: drillhole.planned_depth,
+                azimuth_deg: survey_segments.last().map(|s| s.azimuth_deg).unwrap_or(drillhole.azimuth_deg),
+                dip_deg: survey_segments.last().map(|s| s.dip_deg).unwrap_or(drillhole.dip_deg),
+            });
+        }
+        
+        // Create segments between survey points
+        // Calculate 3D positions for each survey point
+        let mut survey_positions = Vec::new();
+        let mut current_pos = start;
+        survey_positions.push(current_pos);
+        
+        for i in 0..survey_segments.len() - 1 {
+            let from = &survey_segments[i];
+            let to = &survey_segments[i + 1];
+            
+            // Calculate direction for this segment using the "from" point's survey data
+            let segment_dir = drillhole_direction(from.azimuth_deg, from.dip_deg);
+            let segment_length = to.depth - from.depth;
+            
+            if segment_length > 0.001 {
+                current_pos = current_pos + segment_dir * segment_length;
+                survey_positions.push(current_pos);
+            }
+        }
+        
+        // Create visual segments
+        let mut trace_entities = Vec::new();
+        for i in 0..survey_positions.len() - 1 {
+            let from_pos = survey_positions[i];
+            let to_pos = survey_positions[i + 1];
+            let segment_vec = to_pos - from_pos;
+            let segment_length = segment_vec.length();
+            
+            if segment_length > 0.001 {
+                let segment_dir = segment_vec / segment_length;
+                let segment_mid = from_pos + segment_vec * 0.5;
+                
+                let rotation = if segment_dir.length_squared() > f32::EPSILON {
+                    Quat::from_rotation_arc(Vec3::Y, segment_dir)
                 } else {
-                    Visibility::Visible
+                    Quat::IDENTITY
+                };
+                
+                let segment_mesh = if style.use_cylinder {
+                    meshes.add(Mesh::from(Cylinder::new(trace_radius, segment_length)))
+                } else {
+                    meshes.add(Mesh::from(Cuboid::new(
+                        trace_radius * 2.0,
+                        segment_length,
+                        trace_radius * 2.0,
+                    )))
+                };
+                
+                let segment_entity = commands
+                    .spawn((
+                        Name::new(format!("{} Trace Segment {}", drillhole.name, i)),
+                        PbrBundle {
+                            mesh: segment_mesh,
+                            material: material_handle.clone(),
+                            transform: Transform {
+                                translation: segment_mid,
+                                rotation,
+                                scale: Vec3::ONE,
+                            },
+                            visibility: if style.opacity < 0.999 {
+                                Visibility::Visible
+                            } else {
+                                Visibility::Visible
+                            },
+                            ..default()
+                        },
+                        HighlightPulse {
+                            base_color,
+                            speed: 2.4,
+                            phase: (drillhole.id as f32) * 0.37 + 1.3 + (i as f32) * 0.1,
+                            material: material_handle.clone(),
+                        },
+                    ))
+                    .set_parent(parent)
+                    .id();
+                
+                trace_entities.push(segment_entity);
+            }
+        }
+        
+        // Use first segment entity as the main trace entity for compatibility
+        trace_entities.first().copied().unwrap_or(parent)
+    } else {
+        // No survey data - use planned azimuth/dip for straight line
+        let direction_raw = drillhole_direction(drillhole.azimuth_deg, drillhole.dip_deg);
+        let direction = if direction_raw.length_squared() > f32::EPSILON {
+            direction_raw.normalize()
+        } else {
+            Vec3::NEG_Y
+        };
+        let length = drillhole.planned_depth.max(0.5);
+        let mid = start + direction * (length * 0.5);
+        
+        let rotation = if direction.length_squared() > f32::EPSILON {
+            Quat::from_rotation_arc(Vec3::Y, direction)
+        } else {
+            Quat::IDENTITY
+        };
+        let trace_mesh = if style.use_cylinder {
+            meshes.add(Mesh::from(Cylinder::new(trace_radius, length)))
+        } else {
+            meshes.add(Mesh::from(Cuboid::new(
+                trace_radius * 2.0,
+                length,
+                trace_radius * 2.0,
+            )))
+        };
+        commands
+            .spawn((
+                Name::new(format!("{} Trace", drillhole.name)),
+                PbrBundle {
+                    mesh: trace_mesh,
+                    material: material_handle.clone(),
+                    transform: Transform {
+                        translation: mid,
+                        rotation,
+                        scale: Vec3::ONE,
+                    },
+                    visibility: if style.opacity < 0.999 {
+                        Visibility::Visible
+                    } else {
+                        Visibility::Visible
+                    },
+                    ..default()
                 },
-                ..default()
-            },
-            HighlightPulse {
-                base_color,
-                speed: 2.4,
-                phase: (drillhole.id as f32) * 0.37 + 1.3,
-                material: material_handle.clone(),
-            },
-        ))
-        .set_parent(parent)
-        .id();
+                HighlightPulse {
+                    base_color,
+                    speed: 2.4,
+                    phase: (drillhole.id as f32) * 0.37 + 1.3,
+                    material: material_handle.clone(),
+                },
+            ))
+            .set_parent(parent)
+            .id()
+    };
 
     // Render rig if dimensions are provided
     let (rig_prism, rig_mast) = if let Some(rig) = rig {
