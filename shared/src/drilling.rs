@@ -56,6 +56,17 @@ pub struct Drillhole {
     pub status: DrillholeStatus,
     pub rig_id: Option<u64>,
     pub crew_ids: Vec<u64>,
+    /// Survey measurements taken at different depths
+    /// If empty, uses planned azimuth/dip for straight line
+    #[serde(default)]
+    pub survey_points: Vec<SurveyPoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SurveyPoint {
+    pub depth: f32,
+    pub azimuth_deg: f32,
+    pub dip_deg: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

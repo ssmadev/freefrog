@@ -67,7 +67,7 @@ use shared::{
     drain_progress_logs,
     drilling::{
         CollarLocation, Drillhole, DrillholeStatus, DrillingCrew, DrillingProject, Rig,
-        ShiftLength, ShiftPlan, ShiftSlot, MudPumpPosition,
+        ShiftLength, ShiftPlan, ShiftSlot, MudPumpPosition, SurveyPoint,
     },
     take_earthdata_login_prompt, FreeFrogError,
 };
@@ -3746,8 +3746,6 @@ fn draw_data_group_tables(
         "Interval tables",
     );
     data_group_section(ui, drilling, ui_state, DataTableKind::Point, "Point tables");
-
-    render_data_group_windows(ui, drilling, ui_state);
 }
 
 fn data_group_entry(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -3791,14 +3789,14 @@ fn data_group_section(
 
 fn render_data_group_windows(
     ui: &mut egui::Ui,
-    drilling: &DrillingWorkspace,
+    drilling: &mut DrillingWorkspace,
     ui_state: &mut DrillholeUiState,
 ) {
     let ctx = ui.ctx();
     let open_windows: Vec<TableWindowKey> = ui_state.open_data_tables.iter().copied().collect();
 
     for key in open_windows {
-        let Some(project) = drilling.projects.iter().find(|p| p.id == key.project_id) else {
+        let Some(project) = drilling.projects.iter_mut().find(|p| p.id == key.project_id) else {
             ui_state.open_data_tables.remove(&key);
             continue;
         };
@@ -3810,7 +3808,11 @@ fn render_data_group_windows(
             .default_width(table_kind_default_width(key.kind))
             .show(ctx, |ui| match key.kind {
                 DataTableKind::Collar => draw_collar_table(ui, project),
-                DataTableKind::Survey => draw_survey_table(ui, project),
+                DataTableKind::Survey => {
+                    if draw_survey_table(ui, project) {
+                        drilling.dirty = true;
+                    }
+                }
                 DataTableKind::Interval => {
                     ui.label("No interval data yet for this project.");
                 }
@@ -3884,37 +3886,118 @@ fn draw_collar_table(ui: &mut egui::Ui, project: &DrillingProject) {
         });
 }
 
-fn draw_survey_table(ui: &mut egui::Ui, project: &DrillingProject) {
+fn draw_survey_table(
+    ui: &mut egui::Ui,
+    project: &mut DrillingProject,
+) -> bool {
+    let mut dirty = false;
     if project.drillholes.is_empty() {
         ui.label("No surveys available yet for this project.");
-        return;
+        return dirty;
     }
+
+    ui.horizontal(|ui| {
+        ui.label("Select drillhole:");
+        let mut selected_hole_id = None;
+        egui::ComboBox::from_id_source(format!("survey_hole_select_{}", project.id))
+            .selected_text("Select...")
+            .show_ui(ui, |ui| {
+                for drillhole in &project.drillholes {
+                    if ui.selectable_label(false, &drillhole.name).clicked() {
+                        selected_hole_id = Some(drillhole.id);
+                    }
+                }
+            });
+    });
+
+    ui.separator();
 
     egui::ScrollArea::both()
         .id_source(format!("survey_table_scroll_{}", project.id))
         .show(ui, |ui| {
-            egui::Grid::new(format!("survey_table_grid_{}", project.id))
-                .striped(true)
-                .min_col_width(90.0)
-                .show(ui, |ui| {
-                    ui.strong("Hole ID");
-                    ui.strong("From (m)");
-                    ui.strong("To (m)");
-                    ui.strong("Azimuth (°)");
-                    ui.strong("Dip (°)");
-                    ui.end_row();
-
-                    for drillhole in &project.drillholes {
-                        let depth = drillhole.planned_depth.max(0.0);
-                        ui.label(drillhole.name.clone());
-                        ui.label("0.0");
-                        ui.label(format!("{:.2}", depth));
-                        ui.label(format!("{:.1}", drillhole.azimuth_deg));
-                        ui.label(format!("{:.1}", drillhole.dip_deg));
-                        ui.end_row();
+            for drillhole in &mut project.drillholes {
+                ui.collapsing(format!("{} - Survey Points", drillhole.name), |ui| {
+                    // Show planned survey if no actual survey data
+                    if drillhole.survey_points.is_empty() {
+                        ui.label(egui::RichText::new("Using planned azimuth/dip (no survey data)").italics());
+                        ui.horizontal(|ui| {
+                            ui.label("Depth: 0.0 →");
+                            ui.label(format!("{:.2} m", drillhole.planned_depth));
+                            ui.label(format!("Azimuth: {:.2}°, Dip: {:.2}°", drillhole.azimuth_deg, drillhole.dip_deg));
+                        });
+                        ui.separator();
                     }
+
+                    // Display and edit survey points
+                    egui::Grid::new(format!("survey_points_grid_{}_{}", project.id, drillhole.id))
+                        .striped(true)
+                        .min_col_width(100.0)
+                        .num_columns(5)
+                        .show(ui, |ui| {
+                            ui.strong("Depth (m)");
+                            ui.strong("Azimuth (°)");
+                            ui.strong("Dip (°)");
+                            ui.strong("");
+                            ui.strong("");
+                            ui.end_row();
+
+                            // Sort survey points by depth
+                            let mut sorted_points = drillhole.survey_points.clone();
+                            sorted_points.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap());
+
+                            let mut to_remove = None;
+                            for (idx, point) in sorted_points.iter().enumerate() {
+                                let original_idx = drillhole.survey_points.iter().position(|p| 
+                                    (p.depth - point.depth).abs() < 0.001 &&
+                                    (p.azimuth_deg - point.azimuth_deg).abs() < 0.001 &&
+                                    (p.dip_deg - point.dip_deg).abs() < 0.001
+                                ).unwrap_or(idx);
+
+                                ui.label(format!("{:.2}", point.depth));
+                                ui.label(format!("{:.2}", point.azimuth_deg));
+                                ui.label(format!("{:.2}", point.dip_deg));
+                                
+                                if ui.small_button("Edit").clicked() {
+                                    // TODO: Open edit dialog
+                                }
+                                
+                                if ui.small_button("Delete").clicked() {
+                                    to_remove = Some(original_idx);
+                                }
+                                ui.end_row();
+                            }
+
+                            if let Some(idx) = to_remove {
+                                drillhole.survey_points.remove(idx);
+                                dirty = true;
+                            }
+                        });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Add Survey Point").clicked() {
+                            // Add new survey point at planned depth if empty, or at last point depth + 30m
+                            let new_depth = if drillhole.survey_points.is_empty() {
+                                drillhole.planned_depth
+                            } else {
+                                let max_depth = drillhole.survey_points.iter()
+                                    .map(|p| p.depth)
+                                    .fold(0.0, f32::max);
+                                (max_depth + 30.0).min(drillhole.planned_depth)
+                            };
+                            
+                            drillhole.survey_points.push(SurveyPoint {
+                                depth: new_depth,
+                                azimuth_deg: drillhole.azimuth_deg,
+                                dip_deg: drillhole.dip_deg,
+                            });
+                            dirty = true;
+                        }
+                    });
                 });
+            }
         });
+    dirty
 }
 
 fn rig_display_name(project: &DrillingProject, rig_id: Option<u64>) -> String {
@@ -5127,6 +5210,7 @@ fn drillhole_editor_window(
             collar: create.collar,
             azimuth_deg: create.azimuth,
             dip_deg: create.dip,
+            survey_points: Vec::new(),
             planned_depth: create.planned_depth,
             status: create.status,
             rig_id: create.rig_id,
