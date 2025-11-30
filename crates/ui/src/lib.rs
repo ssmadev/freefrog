@@ -59,7 +59,7 @@ use freefrog_io::TopographyData;
 use image;
 use freefrog_viz::{
     spawn_topography, CameraController, GridSettings, MainCamera, MouseControlSettings,
-    OrbitCameraTarget, SunLightSettings,
+    OrbitCameraTarget, SunLightSettings, ViewportRect,
 };
 use serde::{Deserialize, Serialize};
 use serde_json;

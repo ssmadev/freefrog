@@ -1,5 +1,6 @@
 use bevy::input::mouse::{MouseMotion, MouseWheel};
 use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
 use bevy_egui::EguiContexts;
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +30,14 @@ pub struct MouseControlSettings {
 #[derive(Resource, Default, Clone, Copy)]
 pub struct OrbitCameraTarget {
     pub point: Option<Vec3>,
+}
+
+#[derive(Resource, Default, Clone, Copy)]
+pub struct ViewportRect {
+    pub min_x: Option<f32>,
+    pub min_y: Option<f32>,
+    pub max_x: Option<f32>,
+    pub max_y: Option<f32>,
 }
 
 impl Default for SunLightSettings {
@@ -116,8 +125,11 @@ fn camera_controller_system(
     mut query: Query<(&mut Transform, &mut CameraController)>,
 ) {
     let ctx = egui_contexts.ctx_mut();
-    let pointer_captured =
-        ctx.wants_pointer_input() || ctx.is_pointer_over_area() || ctx.wants_keyboard_input();
+    
+    // Only block camera controls if egui is actively using the pointer
+    // This allows camera controls when pointer is over the 3D viewport
+    // Note: We removed ctx.is_pointer_over_area() check as it was too aggressive
+    let pointer_captured = ctx.wants_pointer_input();
 
     if query.is_empty() {
         mouse_motion_events.clear();

@@ -6,7 +6,7 @@ mod topography;
 
 pub use camera::{
     CameraController, CameraControllerPlugin, MainCamera, MouseControlSettings, OrbitCameraTarget,
-    SunLight, SunLightSettings,
+    SunLight, SunLightSettings, ViewportRect,
 };
 pub use topography::spawn_topography;
 
@@ -35,6 +35,7 @@ pub fn register(app: &mut App) {
     app.insert_resource(SunLightSettings::default());
     app.insert_resource(MouseControlSettings::default());
     app.insert_resource(OrbitCameraTarget::default());
+    app.insert_resource(ViewportRect::default());
     app.insert_resource(GridSettings::default());
     app.add_plugins(CameraControllerPlugin);
     app.add_systems(Startup, setup_environment);
