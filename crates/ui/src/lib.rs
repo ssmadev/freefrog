@@ -45,7 +45,6 @@ use bevy::math::primitives::{Cuboid, Cylinder, Sphere};
 use bevy::prelude::*;
 use bevy::render::alpha::AlphaMode;
 use bevy::window::PrimaryWindow;
-use bevy::gizmos::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use directories::ProjectDirs;
 use egui::{epaint::Hsva, TextureHandle};
@@ -59,7 +58,7 @@ use freefrog_io::TopographyData;
 use image;
 use freefrog_viz::{
     spawn_topography, CameraController, GridSettings, MainCamera, MouseControlSettings,
-    OrbitCameraTarget, SunLightSettings, ViewportRect,
+    OrbitCameraTarget, SunLightSettings,
 };
 use serde::{Deserialize, Serialize};
 use serde_json;
@@ -75,8 +74,10 @@ use shared::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use csv::Writer;
+use zip::{write::FileOptions, CompressionMethod, ZipWriter};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LEGACY_STORAGE_ORG: &str = "FreeFrog";
 const LEGACY_STORAGE_APP: &str = "FreeFrog GEO";
@@ -2022,6 +2023,7 @@ fn workspace_ui(
                         &mut scene_layers,
                         &mut drilling,
                         &mut drill_ui,
+                        &mut session,
                     );
                     {
                         let mut zoom_events = events.p1();
@@ -2942,6 +2944,7 @@ fn render_scene_tree(
     scene_layers: &mut SceneLayers,
     drilling: &mut DrillingWorkspace,
     drill_ui: &mut DrillholeUiState,
+    session: &mut ProjectSession,
 ) -> (Vec<ZoomTarget>, bool) {
     let mut zoom_requests = Vec::new();
     let mut delete_topography = false;
@@ -3096,7 +3099,16 @@ fn render_scene_tree(
                         }
 
                         if ui.small_button("Export").clicked() {
-                            // export functionality forthcoming
+                            if let Some(project) = drilling.projects.iter().find(|p| p.id == project_id) {
+                                match export_drilling_project(project, session) {
+                                    Ok(path) => {
+                                        session.status = Some(format!("Exported to: {}", path.display()));
+                                    }
+                                    Err(err) => {
+                                        session.status = Some(format!("Export failed: {err}"));
+                                    }
+                                }
+                            }
                         }
                     });
 
@@ -3976,6 +3988,128 @@ fn autosave_drilling_workspace(session: &mut ProjectSession, workspace: &mut Dri
     }
 }
 
+fn export_drilling_project(
+    project: &DrillingProject,
+    session: &mut ProjectSession,
+) -> Result<PathBuf, String> {
+    // Ask user to select export location
+    let Some(export_path) = rfd::FileDialog::new()
+        .set_file_name(&format!("{}.zip", project.name))
+        .add_filter("ZIP Archive", &["zip"])
+        .save_file()
+    else {
+        return Err("Export cancelled by user.".into());
+    };
+
+    // Create ZIP file
+    let file = File::create(&export_path)
+        .map_err(|e| format!("Failed to create ZIP file: {e}"))?;
+    let mut zip = ZipWriter::new(file);
+    let options = FileOptions::default()
+        .compression_method(CompressionMethod::Deflated);
+
+    // Export Collar table
+    let mut collar_csv = Vec::new();
+    {
+        let mut writer = Writer::from_writer(&mut collar_csv);
+        writer.write_record(&["HOLE_ID", "X", "Y", "Z", "ELEV"])
+            .map_err(|e| format!("Failed to write collar header: {e}"))?;
+        
+        for drillhole in &project.drillholes {
+            let collar = &drillhole.collar;
+            writer.write_record(&[
+                &drillhole.name,
+                &format!("{:.6}", collar.easting as f64),
+                &format!("{:.6}", collar.northing as f64),
+                &format!("{:.6}", collar.elevation as f64),
+                &format!("{:.6}", collar.elevation as f64),
+            ]).map_err(|e| format!("Failed to write collar record: {e}"))?;
+        }
+        writer.flush().map_err(|e| format!("Failed to flush collar CSV: {e}"))?;
+    }
+    zip.start_file("COLLAR/collar.csv", options)
+        .map_err(|e| format!("Failed to add collar CSV to ZIP: {e}"))?;
+    zip.write_all(&collar_csv)
+        .map_err(|e| format!("Failed to write collar CSV to ZIP: {e}"))?;
+
+    // Export Survey table
+    let mut survey_csv = Vec::new();
+    {
+        let mut writer = Writer::from_writer(&mut survey_csv);
+        writer.write_record(&["HOLE_ID", "DEPTH", "AZIMUTH_deg", "DIP_deg"])
+            .map_err(|e| format!("Failed to write survey header: {e}"))?;
+        
+        for drillhole in &project.drillholes {
+            // Start point (depth 0)
+            writer.write_record(&[
+                &drillhole.name,
+                "0.0",
+                &format!("{:.6}", drillhole.azimuth_deg as f64),
+                &format!("{:.6}", drillhole.dip_deg as f64),
+            ]).map_err(|e| format!("Failed to write survey start record: {e}"))?;
+            
+            // End point (planned depth)
+            let depth = drillhole.planned_depth.max(0.0) as f64;
+            writer.write_record(&[
+                &drillhole.name,
+                &format!("{:.6}", depth),
+                &format!("{:.6}", drillhole.azimuth_deg as f64),
+                &format!("{:.6}", drillhole.dip_deg as f64),
+            ]).map_err(|e| format!("Failed to write survey end record: {e}"))?;
+        }
+        writer.flush().map_err(|e| format!("Failed to flush survey CSV: {e}"))?;
+    }
+    zip.start_file("SURVEY/survey.csv", options)
+        .map_err(|e| format!("Failed to add survey CSV to ZIP: {e}"))?;
+    zip.write_all(&survey_csv)
+        .map_err(|e| format!("Failed to write survey CSV to ZIP: {e}"))?;
+
+    // Export Interval (Assay) table - empty with headers
+    let mut assay_csv = Vec::new();
+    {
+        let mut writer = Writer::from_writer(&mut assay_csv);
+        writer.write_record(&["HOLE_ID", "FROM", "TO", "AU_ppm", "CU_pct"])
+            .map_err(|e| format!("Failed to write assay header: {e}"))?;
+        writer.flush().map_err(|e| format!("Failed to flush assay CSV: {e}"))?;
+    }
+    zip.start_file("ASSAY/assay.csv", options)
+        .map_err(|e| format!("Failed to add assay CSV to ZIP: {e}"))?;
+    zip.write_all(&assay_csv)
+        .map_err(|e| format!("Failed to write assay CSV to ZIP: {e}"))?;
+
+    // Export Interval (Lithology) table - empty with headers
+    let mut lith_csv = Vec::new();
+    {
+        let mut writer = Writer::from_writer(&mut lith_csv);
+        writer.write_record(&["HOLE_ID", "FROM", "TO", "CODE", "DESCRIPTION"])
+            .map_err(|e| format!("Failed to write lithology header: {e}"))?;
+        writer.flush().map_err(|e| format!("Failed to flush lithology CSV: {e}"))?;
+    }
+    zip.start_file("LITH/lithology.csv", options)
+        .map_err(|e| format!("Failed to add lithology CSV to ZIP: {e}"))?;
+    zip.write_all(&lith_csv)
+        .map_err(|e| format!("Failed to write lithology CSV to ZIP: {e}"))?;
+
+    // Export Point table - empty with placeholder header
+    let mut point_csv = Vec::new();
+    {
+        let mut writer = Writer::from_writer(&mut point_csv);
+        writer.write_record(&["HOLE_ID", "DEPTH", "X", "Y", "Z"])
+            .map_err(|e| format!("Failed to write point header: {e}"))?;
+        writer.flush().map_err(|e| format!("Failed to flush point CSV: {e}"))?;
+    }
+    zip.start_file("POINT/point.csv", options)
+        .map_err(|e| format!("Failed to add point CSV to ZIP: {e}"))?;
+    zip.write_all(&point_csv)
+        .map_err(|e| format!("Failed to write point CSV to ZIP: {e}"))?;
+
+    // Finalize ZIP
+    zip.finish()
+        .map_err(|e| format!("Failed to finalize ZIP file: {e}"))?;
+
+    Ok(export_path)
+}
+
 fn scene_item_ui<FZoom>(
     ui: &mut egui::Ui,
     label: &str,
@@ -4136,7 +4270,14 @@ fn drillhole_manager_ui(
                     }
 
                     if ui.small_button("Export").clicked() {
-                        // export functionality forthcoming
+                        match export_drilling_project(project, session) {
+                            Ok(path) => {
+                                session.status = Some(format!("Exported to: {}", path.display()));
+                            }
+                            Err(err) => {
+                                session.status = Some(format!("Export failed: {err}"));
+                            }
+                        }
                     }
                 });
 

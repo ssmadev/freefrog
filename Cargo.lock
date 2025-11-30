@@ -2509,6 +2509,7 @@ dependencies = [
  "anyhow",
  "bevy",
  "bevy_egui",
+ "csv",
  "directories",
  "freefrog_geodata",
  "freefrog_io",
@@ -2519,6 +2520,7 @@ dependencies = [
  "serde_json",
  "shared",
  "webbrowser",
+ "zip",
 ]
 
 [[package]]

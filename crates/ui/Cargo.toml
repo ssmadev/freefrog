@@ -13,6 +13,8 @@ rfd = { workspace = true }
 directories = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+csv = { workspace = true }
+zip = { workspace = true }
 shared = { path = "../../shared" }
 freefrog_io = { path = "../io" }
 freefrog_viz = { path = "../viz" }
