@@ -320,11 +320,34 @@ enum SceneNodeId {
     Points,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 struct SceneLayerState {
     visible: bool,
+    #[serde(with = "color_serde")]
     color: Color,
     use_color_gradient: bool, // For topography: enable height-based color gradient
+}
+
+// Helper module for Color serialization
+mod color_serde {
+    use bevy::prelude::Color;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(color: &Color, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let srgba = color.to_srgba();
+        [srgba.red, srgba.green, srgba.blue, srgba.alpha].serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Color, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let [r, g, b, a] = <[f32; 4]>::deserialize(deserializer)?;
+        Ok(Color::srgba(r, g, b, a))
+    }
 }
 
 impl SceneLayerState {
@@ -350,6 +373,7 @@ struct SceneLayers {
     nodes: HashMap<SceneNodeId, SceneLayerState>,
     dirty: bool,
     needs_remesh: bool, // True when topography mesh needs to be rebuilt (color gradient or texture change)
+    storage_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -628,6 +652,7 @@ struct DrillholeUiState {
     setup_coords_window: Option<SetupCoordsWindow>,
     interval_group_editor: Option<IntervalGroupEditor>,
     visible_interval_group: Option<(u64, u64)>, // (project_id, group_id)
+    preview_interval_group: Option<(u64, u64)>, // (project_id, group_id) for preview window
 }
 
 #[derive(Clone)]
@@ -725,6 +750,8 @@ struct RigFormState {
     mud_pit_width: Option<f32>,
     mud_pit_distance: Option<f32>,
     drill_site_size: Option<f32>,
+    // Edit mode
+    edit_id: Option<u64>,
 }
 
 impl RigFormState {
@@ -748,6 +775,7 @@ impl RigFormState {
         self.mud_pit_width = None;
         self.mud_pit_distance = None;
         self.drill_site_size = None;
+        self.edit_id = None;
     }
 }
 
@@ -906,6 +934,7 @@ impl Default for RigFormState {
             mud_pit_width: None,
             mud_pit_distance: None,
             drill_site_size: None,
+            edit_id: None,
         }
     }
 }
@@ -926,6 +955,7 @@ impl Default for DrillholeUiState {
             setup_coords_window: None,
             interval_group_editor: None,
             visible_interval_group: None,
+            preview_interval_group: None,
         }
     }
 }
@@ -986,10 +1016,19 @@ impl Default for SceneLayers {
             SceneLayerState::new(true, Color::srgb(0.3, 0.8, 0.6)),
         );
 
+        let storage_path = if let Some(dirs) = ProjectDirs::from(STORAGE_DOMAIN, STORAGE_ORG, STORAGE_APP_NAME) {
+            let data_dir = dirs.data_local_dir().to_path_buf();
+            let _ = fs::create_dir_all(&data_dir);
+            Some(data_dir.join("scene_layers.json"))
+        } else {
+            None
+        };
+
         Self {
             nodes,
             dirty: false,
             needs_remesh: false,
+            storage_path,
         }
     }
 }
@@ -2477,7 +2516,10 @@ fn workspace_ui(
 
         if let Some(topography) = project.data.topography.as_ref() {
             if scene_layers.visible(SceneNodeId::Topography) {
-                draw_topography_legend(ctx, viewport_rect, topography);
+                // Only show legend if color gradient is enabled
+                if scene_layers.state(SceneNodeId::Topography).use_color_gradient {
+                    draw_topography_legend(ctx, viewport_rect, topography);
+                }
             }
         }
 
@@ -2591,6 +2633,7 @@ fn workspace_ui(
     drillhole_style_window(ctx, &mut drilling, &mut scene_layers, &mut drill_ui);
     setup_coords_window(ctx, &mut drilling, &mut drill_ui);
     interval_group_editor_window(ctx, &mut drilling, &mut drill_ui);
+    interval_group_preview_window(ctx, &drilling, &mut drill_ui);
     
     // Render data group windows separately to avoid borrowing conflicts
     let open_windows: Vec<TableWindowKey> = drill_ui.open_data_tables.iter().copied().collect();
@@ -2637,6 +2680,7 @@ fn workspace_ui(
     
     sync_drilling_to_project(&mut session, &drilling);
     autosave_drilling_workspace(&mut session, &mut drilling);
+    autosave_scene_layers(&mut scene_layers);
 }
 
 #[derive(Component)]
@@ -3880,6 +3924,8 @@ fn data_group_section(
                 // Show interval groups as children of this project entry
                 if !project.interval_groups.is_empty() {
                     ui.indent(format!("interval_groups_{}", project.id), |ui| {
+                        let mut group_to_delete: Option<u64> = None;
+                        
                         for group in &project.interval_groups {
                             let response = ui.selectable_label(false, &group.name);
                             response.context_menu(|ui| {
@@ -3893,7 +3939,7 @@ fn data_group_section(
                                     ui.close_menu();
                                 }
                                 if ui.button("Preview").clicked() {
-                                    // TODO: Preview functionality
+                                    ui_state.preview_interval_group = Some((project.id, group.id));
                                     ui.close_menu();
                                 }
                                 if ui.button("Edit").clicked() {
@@ -3912,7 +3958,7 @@ fn data_group_section(
                                     ui.close_menu();
                                 }
                                 if ui.button("Delete").clicked() {
-                                    // TODO: Delete functionality
+                                    group_to_delete = Some(group.id);
                                     ui.close_menu();
                                 }
                                 if ui.button("Export").clicked() {
@@ -3920,6 +3966,31 @@ fn data_group_section(
                                     ui.close_menu();
                                 }
                             });
+                        }
+                        
+                        // Handle deletion after the loop to avoid borrowing conflicts
+                        if let Some(group_id) = group_to_delete {
+                            // Remove the group from the project
+                            if let Some(index) = project.interval_groups.iter().position(|g| g.id == group_id) {
+                                project.interval_groups.remove(index);
+                            }
+                            
+                            // Remove all interval data for this group from all drillholes
+                            for drillhole in &mut project.drillholes {
+                                drillhole.intervals.remove(&group_id);
+                            }
+                            
+                            // Clear visibility if this group was visible
+                            if ui_state.visible_interval_group == Some((project.id, group_id)) {
+                                ui_state.visible_interval_group = None;
+                            }
+                            
+                            // Clear preview if this group was being previewed
+                            if ui_state.preview_interval_group == Some((project.id, group_id)) {
+                                ui_state.preview_interval_group = None;
+                            }
+                            
+                            drilling.dirty = true;
                         }
                     });
                 }
@@ -4674,6 +4745,112 @@ fn interval_group_editor_window(
     }
 }
 
+fn interval_group_preview_window(
+    ctx: &egui::Context,
+    drilling: &DrillingWorkspace,
+    ui_state: &mut DrillholeUiState,
+) {
+    let Some((project_id, group_id)) = ui_state.preview_interval_group else {
+        return;
+    };
+    
+    let Some(project) = drilling.projects.iter().find(|p| p.id == project_id) else {
+        ui_state.preview_interval_group = None;
+        return;
+    };
+    
+    let Some(group) = project.interval_groups.iter().find(|g| g.id == group_id) else {
+        ui_state.preview_interval_group = None;
+        return;
+    };
+    
+    let title = format!("Preview: {} - {}", project.name, group.name);
+    let mut open = true;
+    let mut close_requested = false;
+    
+    // Collect all intervals for this group from all drillholes
+    let mut all_intervals: Vec<(&String, &IntervalRecord)> = Vec::new();
+    for drillhole in &project.drillholes {
+        if let Some(intervals) = drillhole.intervals.get(&group_id) {
+            for interval in intervals {
+                all_intervals.push((&drillhole.name, interval));
+            }
+        }
+    }
+    
+    // Sort by hole_id, then by from depth
+    all_intervals.sort_by(|a, b| {
+        match a.0.cmp(b.0) {
+            std::cmp::Ordering::Equal => a.1.from.partial_cmp(&b.1.from).unwrap_or(std::cmp::Ordering::Equal),
+            other => other,
+        }
+    });
+    
+    egui::Window::new(&title)
+        .open(&mut open)
+        .default_size([800.0, 600.0])
+        .show(ctx, |ui| {
+            ui.label(format!("Interval Group: {}", group.name));
+            ui.label(format!("Columns: Hole_ID, From, To, {}", group.custom_columns.join(", ")));
+            ui.separator();
+            
+            if all_intervals.is_empty() {
+                ui.label("No interval data available for this group.");
+                ui.label("Add intervals in the Interval Tables window.");
+            } else {
+                egui::ScrollArea::both()
+                    .id_source(format!("interval_preview_scroll_{}_{}", project_id, group_id))
+                    .show(ui, |ui| {
+                        egui::Grid::new(format!("interval_preview_grid_{}_{}", project_id, group_id))
+                            .num_columns(3 + group.custom_columns.len())
+                            .striped(true)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                // Header row
+                                ui.strong("Hole_ID");
+                                ui.strong("From (m)");
+                                ui.strong("To (m)");
+                                for col_name in &group.custom_columns {
+                                    ui.strong(col_name);
+                                }
+                                ui.end_row();
+                                
+                                // Data rows
+                                for (hole_id, interval) in &all_intervals {
+                                    ui.label(hole_id.as_str());
+                                    ui.label(format!("{:.2}", interval.from));
+                                    ui.label(format!("{:.2}", interval.to));
+                                    
+                                    for (col_idx, _col_name) in group.custom_columns.iter().enumerate() {
+                                        let value = interval.custom_values.get(col_idx)
+                                            .map(|s| s.as_str())
+                                            .unwrap_or("");
+                                        ui.label(value);
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+            
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(format!("Total intervals: {}", all_intervals.len()));
+                if ui.button("Close").clicked() {
+                    close_requested = true;
+                }
+            });
+        });
+    
+    if close_requested {
+        open = false;
+    }
+    
+    if !open {
+        ui_state.preview_interval_group = None;
+    }
+}
+
 // Turbo color palette: converts value in [0, 1] to RGB
 fn turbo_color(t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
@@ -4815,6 +4992,16 @@ fn autosave_drilling_workspace(session: &mut ProjectSession, workspace: &mut Dri
     if let Err(err) = workspace.save_if_dirty(&project.root) {
         session.status = Some(format!("Failed to save drilling data: {err}"));
         session.push_log(format!("Failed to save drilling data: {err}"));
+    }
+}
+
+fn autosave_scene_layers(scene_layers: &mut SceneLayers) {
+    // Scene layers state is managed in memory only
+    // The dirty flag is used to trigger scene updates, not persistence
+    // Scene layer visibility/state could be persisted in the future if needed
+    if scene_layers.dirty {
+        // Reset dirty flag after scene updates are processed
+        // (actual updates happen in sync_workspace_scene)
     }
 }
 
@@ -5189,6 +5376,7 @@ fn drillhole_editor_window(
         mud_pit_size: Option<(f32, f32)>,
         mud_pit_distance: Option<f32>,
         drill_site_size: Option<f32>,
+        edit_id: Option<u64>, // If Some, update existing rig; if None, create new
     }
 
     #[derive(Default)]
@@ -5759,41 +5947,88 @@ fn drillhole_editor_window(
                 });
                 
                 ui.add_space(6.0);
-                if ui.button("Create rig").clicked() {
-                    let rig_id = ui_state.rig_form.rig_id.trim();
-                    let company = ui_state.rig_form.company.trim();
-                    if rig_id.is_empty() {
-                        actions.set_status("Rig ID cannot be empty.");
-                    } else if company.is_empty() {
-                        actions.set_status("Rig company cannot be empty.");
-                    } else {
-                        let shift_length = ShiftLength::ALL[ui_state.rig_form.shift_length_index];
-                        let plan = build_shift_plan_from_form(&ui_state.rig_form, shift_length);
-                        actions.create_rig = Some(RigCreateAction {
-                            rig_id: rig_id.to_owned(),
-                            company: company.to_owned(),
-                            shift_length,
-                            plan,
-                            crews: ui_state.rig_form.crews.clone(),
-                            length: ui_state.rig_form.length,
-                            width: ui_state.rig_form.width,
-                            height: ui_state.rig_form.height,
-                            color: if ui_state.rig_form.use_custom_color {
-                                Some(ui_state.rig_form.color)
-                            } else {
-                                None
-                            },
-                            mud_pump_position: ui_state.rig_form.mud_pump_position,
-                            mud_pit_size: if let (Some(l), Some(w)) = (ui_state.rig_form.mud_pit_length, ui_state.rig_form.mud_pit_width) {
-                                Some((l, w))
-                            } else {
-                                None
-                            },
-                            mud_pit_distance: ui_state.rig_form.mud_pit_distance,
-                            drill_site_size: ui_state.rig_form.drill_site_size,
-                        });
-                        actions.set_status("Rig added to project.");
+                if let Some(edit_id) = ui_state.rig_form.edit_id {
+                    // Edit mode
+                    if ui.button("Update rig").clicked() {
+                        let rig_id = ui_state.rig_form.rig_id.trim();
+                        let company = ui_state.rig_form.company.trim();
+                        if rig_id.is_empty() {
+                            actions.set_status("Rig ID cannot be empty.");
+                        } else if company.is_empty() {
+                            actions.set_status("Rig company cannot be empty.");
+                        } else {
+                            let shift_length = ShiftLength::ALL[ui_state.rig_form.shift_length_index];
+                            let plan = build_shift_plan_from_form(&ui_state.rig_form, shift_length);
+                            actions.create_rig = Some(RigCreateAction {
+                                rig_id: rig_id.to_owned(),
+                                company: company.to_owned(),
+                                shift_length,
+                                plan,
+                                crews: ui_state.rig_form.crews.clone(),
+                                length: ui_state.rig_form.length,
+                                width: ui_state.rig_form.width,
+                                height: ui_state.rig_form.height,
+                                color: if ui_state.rig_form.use_custom_color {
+                                    Some(ui_state.rig_form.color)
+                                } else {
+                                    None
+                                },
+                                mud_pump_position: ui_state.rig_form.mud_pump_position,
+                                mud_pit_size: if let (Some(l), Some(w)) = (ui_state.rig_form.mud_pit_length, ui_state.rig_form.mud_pit_width) {
+                                    Some((l, w))
+                                } else {
+                                    None
+                                },
+                                mud_pit_distance: ui_state.rig_form.mud_pit_distance,
+                                drill_site_size: ui_state.rig_form.drill_site_size,
+                                edit_id: Some(edit_id),
+                            });
+                            actions.set_status("Rig updated.");
+                            actions.reset_rig_form = true;
+                        }
+                    }
+                    if ui.button("Cancel").clicked() {
                         actions.reset_rig_form = true;
+                    }
+                } else {
+                    // Create mode
+                    if ui.button("Create rig").clicked() {
+                        let rig_id = ui_state.rig_form.rig_id.trim();
+                        let company = ui_state.rig_form.company.trim();
+                        if rig_id.is_empty() {
+                            actions.set_status("Rig ID cannot be empty.");
+                        } else if company.is_empty() {
+                            actions.set_status("Rig company cannot be empty.");
+                        } else {
+                            let shift_length = ShiftLength::ALL[ui_state.rig_form.shift_length_index];
+                            let plan = build_shift_plan_from_form(&ui_state.rig_form, shift_length);
+                            actions.create_rig = Some(RigCreateAction {
+                                rig_id: rig_id.to_owned(),
+                                company: company.to_owned(),
+                                shift_length,
+                                plan,
+                                crews: ui_state.rig_form.crews.clone(),
+                                length: ui_state.rig_form.length,
+                                width: ui_state.rig_form.width,
+                                height: ui_state.rig_form.height,
+                                color: if ui_state.rig_form.use_custom_color {
+                                    Some(ui_state.rig_form.color)
+                                } else {
+                                    None
+                                },
+                                mud_pump_position: ui_state.rig_form.mud_pump_position,
+                                mud_pit_size: if let (Some(l), Some(w)) = (ui_state.rig_form.mud_pit_length, ui_state.rig_form.mud_pit_width) {
+                                    Some((l, w))
+                                } else {
+                                    None
+                                },
+                                mud_pit_distance: ui_state.rig_form.mud_pit_distance,
+                                drill_site_size: ui_state.rig_form.drill_site_size,
+                                edit_id: None,
+                            });
+                            actions.set_status("Rig added to project.");
+                            actions.reset_rig_form = true;
+                        }
                     }
                 }
             }
@@ -5832,6 +6067,44 @@ fn drillhole_editor_window(
                                     egui::Color32::from_rgb(200, 90, 90),
                                     "(Suspended)",
                                 );
+                            }
+                            if ui.small_button("Edit").clicked() {
+                                // Load rig data into form for editing
+                                if let Some(actual_rig) = workspace.projects[index]
+                                    .rigs
+                                    .iter()
+                                    .find(|r| r.id == rig.id)
+                                {
+                                    ui_state.rig_form.rig_id = actual_rig.rig_id.clone();
+                                    ui_state.rig_form.company = actual_rig.company.clone();
+                                    ui_state.rig_form.shift_length_index = ShiftLength::ALL.iter()
+                                        .position(|&l| l == actual_rig.shift_length_hours)
+                                        .unwrap_or(0);
+                                    ui_state.rig_form.day = actual_rig.shift_plan.day;
+                                    ui_state.rig_form.swing = actual_rig.shift_plan.swing;
+                                    ui_state.rig_form.night = actual_rig.shift_plan.night;
+                                    ui_state.rig_form.crews = actual_rig.crews.iter().map(|c| CrewEntry {
+                                        name: c.name.clone(),
+                                        slot: c.slot,
+                                    }).collect();
+                                    ui_state.rig_form.length = actual_rig.length;
+                                    ui_state.rig_form.width = actual_rig.width;
+                                    ui_state.rig_form.height = actual_rig.height;
+                                    ui_state.rig_form.use_custom_color = actual_rig.color.is_some();
+                                    ui_state.rig_form.color = actual_rig.color.unwrap_or([0.5, 0.5, 0.5, 1.0]);
+                                    ui_state.rig_form.mud_pump_position = actual_rig.mud_pump_position;
+                                    if let Some((l, w)) = actual_rig.mud_pit_size {
+                                        ui_state.rig_form.mud_pit_length = Some(l);
+                                        ui_state.rig_form.mud_pit_width = Some(w);
+                                    } else {
+                                        ui_state.rig_form.mud_pit_length = None;
+                                        ui_state.rig_form.mud_pit_width = None;
+                                    }
+                                    ui_state.rig_form.mud_pit_distance = actual_rig.mud_pit_distance;
+                                    ui_state.rig_form.drill_site_size = actual_rig.drill_site_size;
+                                    ui_state.rig_form.edit_id = Some(rig.id);
+                                    ui_state.rig_settings_open = true;
+                                }
                             }
                             if ui.small_button("Remove").clicked() {
                                 remove_rig = Some(rig.id);
@@ -5966,7 +6239,6 @@ fn drillhole_editor_window(
     }
 
     if let Some(rig_action) = create_rig {
-        let rig_entry_id = workspace.next_rig_id();
         let mut crews = Vec::with_capacity(rig_action.crews.len());
         for entry in &rig_action.crews {
             let crew_id = workspace.next_crew_id();
@@ -5977,25 +6249,48 @@ fn drillhole_editor_window(
             });
         }
 
-        let project = &mut workspace.projects[index];
-        project.rigs.push(Rig {
-            id: rig_entry_id,
-            rig_id: rig_action.rig_id,
-            company: rig_action.company,
-            shift_length_hours: rig_action.shift_length,
-            shift_plan: rig_action.plan,
-            crews,
-            active: true,
-            length: rig_action.length,
-            width: rig_action.width,
-            height: rig_action.height,
-            color: rig_action.color,
-            mud_pump_position: rig_action.mud_pump_position,
-            mud_pit_size: rig_action.mud_pit_size,
-            mud_pit_distance: rig_action.mud_pit_distance,
-            drill_site_size: rig_action.drill_site_size,
-        });
-        workspace.mark_changed();
+        if let Some(edit_id) = rig_action.edit_id {
+            // Update existing rig
+            let project = &mut workspace.projects[index];
+            if let Some(rig) = project.rigs.iter_mut().find(|r| r.id == edit_id) {
+                rig.rig_id = rig_action.rig_id;
+                rig.company = rig_action.company;
+                rig.shift_length_hours = rig_action.shift_length;
+                rig.shift_plan = rig_action.plan;
+                rig.crews = crews;
+                rig.length = rig_action.length;
+                rig.width = rig_action.width;
+                rig.height = rig_action.height;
+                rig.color = rig_action.color;
+                rig.mud_pump_position = rig_action.mud_pump_position;
+                rig.mud_pit_size = rig_action.mud_pit_size;
+                rig.mud_pit_distance = rig_action.mud_pit_distance;
+                rig.drill_site_size = rig_action.drill_site_size;
+            }
+            workspace.mark_changed();
+        } else {
+            // Create new rig
+            let rig_entry_id = workspace.next_rig_id();
+            let project = &mut workspace.projects[index];
+            project.rigs.push(Rig {
+                id: rig_entry_id,
+                rig_id: rig_action.rig_id,
+                company: rig_action.company,
+                shift_length_hours: rig_action.shift_length,
+                shift_plan: rig_action.plan,
+                crews,
+                active: true,
+                length: rig_action.length,
+                width: rig_action.width,
+                height: rig_action.height,
+                color: rig_action.color,
+                mud_pump_position: rig_action.mud_pump_position,
+                mud_pit_size: rig_action.mud_pit_size,
+                mud_pit_distance: rig_action.mud_pit_distance,
+                drill_site_size: rig_action.drill_site_size,
+            });
+            workspace.mark_changed();
+        }
     }
 
     if reset_drill_form {
@@ -7236,6 +7531,9 @@ fn spawn_interval_segments(
             Color::srgba(0.5, 0.5, 0.5, interval_group.visualization.opacity)
         };
         
+        // Store base_color for glow animation
+        let base_color = color;
+        
         let rotation = if segment_dir.length_squared() > f32::EPSILON {
             Quat::from_rotation_arc(Vec3::Y, segment_dir)
         } else {
@@ -7253,7 +7551,7 @@ fn spawn_interval_segments(
         };
         
         let material_handle = materials.add(StandardMaterial {
-            base_color: color,
+            base_color,
             alpha_mode: if interval_group.visualization.opacity < 0.999 {
                 AlphaMode::Blend
             } else {
@@ -7267,7 +7565,7 @@ fn spawn_interval_segments(
                 Name::new(format!("{} Interval Segment {}-{}", drillhole.name, interval.from, interval.to)),
                 PbrBundle {
                     mesh: segment_mesh,
-                    material: material_handle,
+                    material: material_handle.clone(),
                     transform: Transform {
                         translation: segment_mid,
                         rotation,
@@ -7275,6 +7573,12 @@ fn spawn_interval_segments(
                     },
                     visibility: Visibility::Visible,
                     ..default()
+                },
+                HighlightPulse {
+                    base_color,
+                    speed: 2.4,
+                    phase: (drillhole.id as f32) * 0.37 + 1.3 + (interval.from + interval.to) * 0.1,
+                    material: material_handle,
                 },
             ))
             .set_parent(parent)
