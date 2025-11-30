@@ -3829,45 +3829,6 @@ fn data_group_section(
     });
 }
 
-fn render_data_group_windows(
-    ui: &mut egui::Ui,
-    drilling: &mut DrillingWorkspace,
-    ui_state: &mut DrillholeUiState,
-) {
-    let ctx = ui.ctx();
-    let open_windows: Vec<TableWindowKey> = ui_state.open_data_tables.iter().copied().collect();
-
-    for key in open_windows {
-        let Some(project) = drilling.projects.iter_mut().find(|p| p.id == key.project_id) else {
-            ui_state.open_data_tables.remove(&key);
-            continue;
-        };
-
-        let mut open = true;
-        let title = format!("{} – {}", project.name, table_kind_title(key.kind));
-        egui::Window::new(title)
-            .open(&mut open)
-            .default_width(table_kind_default_width(key.kind))
-            .show(ctx, |ui| match key.kind {
-                DataTableKind::Collar => draw_collar_table(ui, project),
-                DataTableKind::Survey => {
-                    if draw_survey_table(ui, project) {
-                        drilling.dirty = true;
-                    }
-                }
-                DataTableKind::Interval => {
-                    ui.label("No interval data yet for this project.");
-                }
-                DataTableKind::Point => {
-                    ui.label("No point data yet for this project.");
-                }
-            });
-
-        if !open {
-            ui_state.open_data_tables.remove(&key);
-        }
-    }
-}
 
 fn table_kind_title(kind: DataTableKind) -> &'static str {
     match kind {
