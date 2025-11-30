@@ -4361,10 +4361,14 @@ fn interval_group_editor_window(
             ui.add_space(8.0);
             ui.label("Custom columns (besides Hole_ID, From, To):");
             ui.horizontal(|ui| {
-                let mut new_col = String::new();
+                let new_col_id = format!("new_col_input_{}", project_id);
+                let mut new_col = ui.data(|d| d.get_temp::<String>(egui::Id::new(&new_col_id))).unwrap_or_default();
                 ui.text_edit_singleline(&mut new_col);
+                ui.data_mut(|d| d.insert_temp(egui::Id::new(&new_col_id), new_col.clone()));
                 if ui.button("Add Column").clicked() && !new_col.trim().is_empty() {
                     editor.custom_columns.push(new_col.trim().to_string());
+                    // Clear the input after adding
+                    ui.data_mut(|d| d.insert_temp(egui::Id::new(&new_col_id), String::new()));
                 }
             });
             
