@@ -3899,19 +3899,34 @@ fn draw_survey_table(
         return dirty;
     }
 
+    // Store selected drillhole ID in a persistent way
+    let combo_id = format!("survey_hole_select_{}", project.id);
+    let mut selected_hole_id = ui.data(|d| d.get_temp::<Option<u64>>(egui::Id::new(&combo_id))).flatten();
+    
     ui.horizontal(|ui| {
         ui.label("Select drillhole:");
-        let mut selected_hole_id = None;
-        egui::ComboBox::from_id_source(format!("survey_hole_select_{}", project.id))
-            .selected_text("Select...")
+        let selected_text = selected_hole_id
+            .and_then(|id| project.drillholes.iter().find(|d| d.id == id))
+            .map(|d| d.name.as_str())
+            .unwrap_or("Select...");
+        
+        egui::ComboBox::from_id_source(&combo_id)
+            .selected_text(selected_text)
             .show_ui(ui, |ui| {
+                if ui.selectable_label(selected_hole_id.is_none(), "All drillholes").clicked() {
+                    selected_hole_id = None;
+                }
                 for drillhole in &project.drillholes {
-                    if ui.selectable_label(false, &drillhole.name).clicked() {
+                    let is_selected = selected_hole_id == Some(drillhole.id);
+                    if ui.selectable_label(is_selected, &drillhole.name).clicked() {
                         selected_hole_id = Some(drillhole.id);
                     }
                 }
             });
     });
+    
+    // Store the selection
+    ui.data_mut(|d| d.insert_temp(egui::Id::new(&combo_id), selected_hole_id));
 
     ui.separator();
 
@@ -3919,6 +3934,13 @@ fn draw_survey_table(
         .id_source(format!("survey_table_scroll_{}", project.id))
         .show(ui, |ui| {
             for drillhole in &mut project.drillholes {
+                // Filter by selected drillhole if one is selected
+                if let Some(selected_id) = selected_hole_id {
+                    if drillhole.id != selected_id {
+                        continue;
+                    }
+                }
+                
                 ui.collapsing(format!("{} - Survey Points", drillhole.name), |ui| {
                     // Show planned survey if no actual survey data
                     if drillhole.survey_points.is_empty() {
@@ -3944,28 +3966,73 @@ fn draw_survey_table(
                             ui.strong("");
                             ui.end_row();
 
-                            // Sort survey points by depth
-                            let mut sorted_points = drillhole.survey_points.clone();
-                            sorted_points.sort_by(|a, b| a.depth.partial_cmp(&b.depth).unwrap());
+                            // Sort survey points by depth - use indices to maintain references
+                            let mut sorted_indices: Vec<usize> = (0..drillhole.survey_points.len()).collect();
+                            sorted_indices.sort_by(|&a, &b| {
+                                drillhole.survey_points[a].depth.partial_cmp(&drillhole.survey_points[b].depth).unwrap()
+                            });
 
                             let mut to_remove = None;
-                            for (idx, point) in sorted_points.iter().enumerate() {
-                                let original_idx = drillhole.survey_points.iter().position(|p| 
-                                    (p.depth - point.depth).abs() < 0.001 &&
-                                    (p.azimuth_deg - point.azimuth_deg).abs() < 0.001 &&
-                                    (p.dip_deg - point.dip_deg).abs() < 0.001
-                                ).unwrap_or(idx);
-
-                                ui.label(format!("{:.2}", point.depth));
-                                ui.label(format!("{:.2}", point.azimuth_deg));
-                                ui.label(format!("{:.2}", point.dip_deg));
+                            for &point_idx in &sorted_indices {
+                                let point = &mut drillhole.survey_points[point_idx];
                                 
-                                if ui.small_button("Edit").clicked() {
-                                    // TODO: Open edit dialog
+                                // Inline editing - directly editable fields
+                                let depth_id = format!("survey_depth_{}_{}_{}", project.id, drillhole.id, point_idx);
+                                let azimuth_id = format!("survey_azimuth_{}_{}_{}", project.id, drillhole.id, point_idx);
+                                let dip_id = format!("survey_dip_{}_{}_{}", project.id, drillhole.id, point_idx);
+                                
+                                let mut depth_str = format!("{:.2}", point.depth);
+                                let mut azimuth_str = format!("{:.2}", point.azimuth_deg);
+                                let mut dip_str = format!("{:.2}", point.dip_deg);
+                                
+                                // Check if this point is being edited
+                                let is_editing = ui.data(|d| d.get_temp::<bool>(egui::Id::new(&depth_id)).unwrap_or(false));
+                                
+                                if is_editing {
+                                    // Edit mode - show text inputs
+                                    if ui.add(egui::TextEdit::singleline(&mut depth_str)
+                                        .desired_width(80.0)
+                                        .id(egui::Id::new(&depth_id))).changed() {
+                                        if let Ok(new_depth) = depth_str.parse::<f32>() {
+                                            point.depth = new_depth;
+                                            dirty = true;
+                                        }
+                                    }
+                                    
+                                    if ui.add(egui::TextEdit::singleline(&mut azimuth_str)
+                                        .desired_width(80.0)
+                                        .id(egui::Id::new(&azimuth_id))).changed() {
+                                        if let Ok(new_azimuth) = azimuth_str.parse::<f32>() {
+                                            point.azimuth_deg = new_azimuth;
+                                            dirty = true;
+                                        }
+                                    }
+                                    
+                                    if ui.add(egui::TextEdit::singleline(&mut dip_str)
+                                        .desired_width(80.0)
+                                        .id(egui::Id::new(&dip_id))).changed() {
+                                        if let Ok(new_dip) = dip_str.parse::<f32>() {
+                                            point.dip_deg = new_dip;
+                                            dirty = true;
+                                        }
+                                    }
+                                    
+                                    if ui.small_button("Done").clicked() {
+                                        ui.data_mut(|d| d.insert_temp(egui::Id::new(&depth_id), false));
+                                    }
+                                } else {
+                                    // View mode - show labels
+                                    ui.label(format!("{:.2}", point.depth));
+                                    ui.label(format!("{:.2}", point.azimuth_deg));
+                                    ui.label(format!("{:.2}", point.dip_deg));
+                                    
+                                    if ui.small_button("Edit").clicked() {
+                                        ui.data_mut(|d| d.insert_temp(egui::Id::new(&depth_id), true));
+                                    }
                                 }
                                 
                                 if ui.small_button("Delete").clicked() {
-                                    to_remove = Some(original_idx);
+                                    to_remove = Some(point_idx);
                                 }
                                 ui.end_row();
                             }
