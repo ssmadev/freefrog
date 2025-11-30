@@ -2040,6 +2040,13 @@ fn workspace_ui(
         .default_width(280.0)
         .show(ctx, |ui| {
             ui.heading("Scene Objects");
+            ui.horizontal(|ui| {
+                if ui.button("🔄 Refresh Scene").clicked() {
+                    // Force scene refresh by incrementing drilling version
+                    drilling.version += 1;
+                }
+                ui.label("Refresh scene after making changes");
+            });
             ui.separator();
             egui::ScrollArea::vertical()
                 .id_source("workspace_scene_tree")
@@ -3806,57 +3813,6 @@ fn draw_data_group_tables(
         "Interval tables",
     );
     data_group_section(ui, drilling, ui_state, DataTableKind::Point, "Point tables");
-    
-    // Show interval groups for each project
-    for project in &drilling.projects {
-        if !project.interval_groups.is_empty() {
-            ui.add_space(4.0);
-            ui.strong(format!("{} – Interval Groups", project.name));
-            ui.indent(format!("interval_groups_{}", project.id), |ui| {
-                for group in &project.interval_groups {
-                    let response = ui.selectable_label(false, &group.name);
-                    response.context_menu(|ui| {
-                        let is_visible = ui_state.visible_interval_group == Some((project.id, group.id));
-                        if ui.button(if is_visible { "Hide in Scene" } else { "Toggle in Scene" }).clicked() {
-                            if is_visible {
-                                ui_state.visible_interval_group = None;
-                            } else {
-                                ui_state.visible_interval_group = Some((project.id, group.id));
-                            }
-                            ui.close_menu();
-                        }
-                        if ui.button("Preview").clicked() {
-                            // TODO: Preview functionality
-                            ui.close_menu();
-                        }
-                        if ui.button("Edit").clicked() {
-                            ui_state.interval_group_editor = Some(IntervalGroupEditor {
-                                project_id: project.id,
-                                group_id: Some(group.id),
-                                name: group.name.clone(),
-                                custom_columns: group.custom_columns.clone(),
-                                open: true,
-                                color_column: group.visualization.color_column.clone(),
-                                min_value: group.visualization.min_value,
-                                max_value: group.visualization.max_value,
-                                opacity: group.visualization.opacity,
-                                thickness: group.visualization.thickness,
-                            });
-                            ui.close_menu();
-                        }
-                        if ui.button("Delete").clicked() {
-                            // TODO: Delete functionality
-                            ui.close_menu();
-                        }
-                        if ui.button("Export").clicked() {
-                            // TODO: Export functionality
-                            ui.close_menu();
-                        }
-                    });
-                }
-            });
-        }
-    }
 }
 
 fn data_group_entry(ui: &mut egui::Ui, label: &str) -> egui::Response {
@@ -3920,6 +3876,53 @@ fn data_group_section(
                         ui.close_menu();
                     }
                 });
+                
+                // Show interval groups as children of this project entry
+                if !project.interval_groups.is_empty() {
+                    ui.indent(format!("interval_groups_{}", project.id), |ui| {
+                        for group in &project.interval_groups {
+                            let response = ui.selectable_label(false, &group.name);
+                            response.context_menu(|ui| {
+                                let is_visible = ui_state.visible_interval_group == Some((project.id, group.id));
+                                if ui.button(if is_visible { "Hide in Scene" } else { "Toggle in Scene" }).clicked() {
+                                    if is_visible {
+                                        ui_state.visible_interval_group = None;
+                                    } else {
+                                        ui_state.visible_interval_group = Some((project.id, group.id));
+                                    }
+                                    ui.close_menu();
+                                }
+                                if ui.button("Preview").clicked() {
+                                    // TODO: Preview functionality
+                                    ui.close_menu();
+                                }
+                                if ui.button("Edit").clicked() {
+                                    ui_state.interval_group_editor = Some(IntervalGroupEditor {
+                                        project_id: project.id,
+                                        group_id: Some(group.id),
+                                        name: group.name.clone(),
+                                        custom_columns: group.custom_columns.clone(),
+                                        open: true,
+                                        color_column: group.visualization.color_column.clone(),
+                                        min_value: group.visualization.min_value,
+                                        max_value: group.visualization.max_value,
+                                        opacity: group.visualization.opacity,
+                                        thickness: group.visualization.thickness,
+                                    });
+                                    ui.close_menu();
+                                }
+                                if ui.button("Delete").clicked() {
+                                    // TODO: Delete functionality
+                                    ui.close_menu();
+                                }
+                                if ui.button("Export").clicked() {
+                                    // TODO: Export functionality
+                                    ui.close_menu();
+                                }
+                            });
+                        }
+                    });
+                }
             }
         }
     });
@@ -4465,6 +4468,81 @@ fn interval_group_editor_window(
                     });
                 } else {
                     ui.label("Category column - using discrete colors");
+                    ui.add_space(4.0);
+                    
+                    // Show and allow editing category colors
+                    if let Some(ref col_name) = editor.color_column {
+                        // Collect all categories from existing data
+                        let mut categories = std::collections::HashSet::new();
+                        if let Some(proj) = drilling.projects.iter().find(|p| p.id == project_id) {
+                            if let Some(col_idx) = proj.interval_groups.iter()
+                                .find(|g| g.id == group_id.unwrap_or(0))
+                                .and_then(|g| g.custom_columns.iter().position(|c| c == col_name)) {
+                                for drillhole in &proj.drillholes {
+                                    if let Some(intervals) = drillhole.intervals.get(&group_id.unwrap_or(0)) {
+                                        for interval in intervals {
+                                            if let Some(val) = interval.custom_values.get(col_idx) {
+                                                if !val.trim().is_empty() && val.parse::<f32>().is_err() {
+                                                    categories.insert(val.clone());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        
+                        if !categories.is_empty() {
+                            let mut sorted_categories: Vec<String> = categories.into_iter().collect();
+                            sorted_categories.sort();
+                            
+                            ui.label("Category colors:");
+                            ui.indent("category_colors", |ui| {
+                                for category in sorted_categories {
+                                    ui.horizontal(|ui| {
+                                        ui.label(&category);
+                                        
+                                        // Get or create color for this category
+                                        let color_id = format!("cat_color_{}_{}", project_id, category);
+                                        let mut color = ui.data(|d| {
+                                            d.get_temp::<[f32; 4]>(egui::Id::new(&color_id))
+                                        }).unwrap_or_else(|| {
+                                            // Try to get from existing group, or generate new
+                                            if let Some(proj) = drilling.projects.iter().find(|p| p.id == project_id) {
+                                                if let Some(group) = proj.interval_groups.iter()
+                                                    .find(|g| g.id == group_id.unwrap_or(0)) {
+                                                    group.visualization.category_colors
+                                                        .get(&category)
+                                                        .copied()
+                                                        .unwrap_or_else(|| {
+                                                            let colors = generate_category_colors(&[category.clone()]);
+                                                            colors.get(&category).copied().unwrap_or([0.5, 0.5, 0.5, 1.0])
+                                                        })
+                                                } else {
+                                                    let colors = generate_category_colors(&[category.clone()]);
+                                                    colors.get(&category).copied().unwrap_or([0.5, 0.5, 0.5, 1.0])
+                                                }
+                                            } else {
+                                                let colors = generate_category_colors(&[category.clone()]);
+                                                colors.get(&category).copied().unwrap_or([0.5, 0.5, 0.5, 1.0])
+                                            }
+                                        });
+                                        
+                                        // Color picker
+                                        let mut color_rgb = [color[0], color[1], color[2]];
+                                        if ui.color_edit_button_rgb(&mut color_rgb).changed() {
+                                            color[0] = color_rgb[0];
+                                            color[1] = color_rgb[1];
+                                            color[2] = color_rgb[2];
+                                            ui.data_mut(|d| d.insert_temp(egui::Id::new(&color_id), color));
+                                        } else {
+                                            ui.data_mut(|d| d.insert_temp(egui::Id::new(&color_id), color));
+                                        }
+                                    });
+                                }
+                            });
+                        }
+                    }
                 }
             }
             
@@ -4513,9 +4591,34 @@ fn interval_group_editor_window(
                                             }
                                         }
                                     }
-                                    if !categories.is_empty() {
-                                        let category_vec: Vec<String> = categories.into_iter().collect();
-                                        viz.category_colors = generate_category_colors(&category_vec);
+                                    // Load colors from UI data or use existing/generated colors
+                                    for category in categories {
+                                        let color_id = format!("cat_color_{}_{}", project_id, category);
+                                        if let Some(existing_group) = proj.interval_groups.iter()
+                                            .find(|g| g.id == group_id.unwrap_or(0)) {
+                                            // Try to get from existing group first
+                                            if let Some(&color) = existing_group.visualization.category_colors.get(&category) {
+                                                viz.category_colors.insert(category.clone(), color);
+                                            } else {
+                                                // Try to get from UI data
+                                                let color = ctx.data(|d| {
+                                                    d.get_temp::<[f32; 4]>(egui::Id::new(&color_id))
+                                                }).unwrap_or_else(|| {
+                                                    let colors = generate_category_colors(&[category.clone()]);
+                                                    colors.get(&category).copied().unwrap_or([0.5, 0.5, 0.5, 1.0])
+                                                });
+                                                viz.category_colors.insert(category, color);
+                                            }
+                                        } else {
+                                            // New group - get from UI data or generate
+                                            let color = ctx.data(|d| {
+                                                d.get_temp::<[f32; 4]>(egui::Id::new(&color_id))
+                                            }).unwrap_or_else(|| {
+                                                let colors = generate_category_colors(&[category.clone()]);
+                                                colors.get(&category).copied().unwrap_or([0.5, 0.5, 0.5, 1.0])
+                                            });
+                                            viz.category_colors.insert(category, color);
+                                        }
                                     }
                                 }
                             }
