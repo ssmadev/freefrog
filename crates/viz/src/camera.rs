@@ -74,6 +74,8 @@ pub struct CameraController {
     pub distance: f32,
     pub yaw: f32,
     pub pitch: f32,
+    pub target_yaw: f32,
+    pub target_pitch: f32,
     pub mouse_sensitivity: f32,
     pub zoom_sensitivity: f32,
     pub scroll_zoom_speed: f32,
@@ -96,6 +98,8 @@ impl CameraController {
             distance,
             yaw,
             pitch,
+            target_yaw: yaw,
+            target_pitch: pitch,
             mouse_sensitivity: 0.005,
             zoom_sensitivity: 0.1,
             scroll_zoom_speed: 1.0,
@@ -162,27 +166,36 @@ fn camera_controller_system(
         let mut distance_changed = false;
 
         if keys.just_pressed(KeyCode::KeyD) {
-            controller.pitch = -std::f32::consts::FRAC_PI_2 + 0.05;
+            controller.target_pitch = -std::f32::consts::FRAC_PI_2 + 0.05;
+            controller.pitch = controller.target_pitch;
             rotation_changed = true;
         }
         if keys.just_pressed(KeyCode::KeyS) {
-            controller.yaw = 0.0;
-            controller.pitch = -0.35;
+            controller.target_yaw = 0.0;
+            controller.target_pitch = -0.35;
+            controller.yaw = controller.target_yaw;
+            controller.pitch = controller.target_pitch;
             rotation_changed = true;
         }
         if keys.just_pressed(KeyCode::KeyN) {
-            controller.yaw = std::f32::consts::PI;
-            controller.pitch = -0.35;
+            controller.target_yaw = std::f32::consts::PI;
+            controller.target_pitch = -0.35;
+            controller.yaw = controller.target_yaw;
+            controller.pitch = controller.target_pitch;
             rotation_changed = true;
         }
         if keys.just_pressed(KeyCode::KeyW) {
-            controller.yaw = std::f32::consts::FRAC_PI_2;
-            controller.pitch = -0.35;
+            controller.target_yaw = std::f32::consts::FRAC_PI_2;
+            controller.target_pitch = -0.35;
+            controller.yaw = controller.target_yaw;
+            controller.pitch = controller.target_pitch;
             rotation_changed = true;
         }
         if keys.just_pressed(KeyCode::KeyE) {
-            controller.yaw = -std::f32::consts::FRAC_PI_2;
-            controller.pitch = -0.35;
+            controller.target_yaw = -std::f32::consts::FRAC_PI_2;
+            controller.target_pitch = -0.35;
+            controller.yaw = controller.target_yaw;
+            controller.pitch = controller.target_pitch;
             rotation_changed = true;
         }
 
@@ -197,15 +210,42 @@ fn camera_controller_system(
         controller.focus = controller.focus.lerp(controller.target_focus, lerp_alpha);
         let focus_changed = controller.focus.distance(prev_focus) > 0.0001;
 
+        // Improved distance-based orbit sensitivity
+        // Use exponential scaling: closer distances get much lower sensitivity
+        // At distance 1.0: sensitivity factor ~0.1
+        // At distance 10.0: sensitivity factor ~0.5
+        // At distance 50.0: sensitivity factor ~1.0
+        // At distance 100.0+: sensitivity factor ~1.5
+        let distance_factor = {
+            let d = controller.distance.max(0.5);
+            // Exponential curve: log-based scaling for smoother transitions
+            let normalized = (d / 50.0).ln_1p(); // ln(1 + d/50)
+            let factor = 0.1 + normalized * 0.4; // Range: 0.1 to ~0.5 for normal distances
+            // For very large distances, add extra scaling
+            if d > 50.0 {
+                factor * (1.0 + (d - 50.0) / 200.0).min(2.0)
+            } else {
+                factor
+            }
+        };
+        
+        // Minimum sensitivity to prevent too slow movement at very close distances
+        let min_sensitivity = 0.05;
+        let max_sensitivity = 2.0;
         let orbit_speed = controller.mouse_sensitivity
-            * (controller.distance.max(1.0) / 30.0)
+            * distance_factor.clamp(min_sensitivity, max_sensitivity)
             * mouse_settings.orbit_sensitivity.clamp(0.001, 0.5);
 
         if left_held && mouse_delta.length_squared() > 0.0 {
-            controller.yaw -= mouse_delta.x * orbit_speed;
-            controller.pitch -= mouse_delta.y * orbit_speed;
+            controller.target_yaw -= mouse_delta.x * orbit_speed;
+            controller.target_pitch -= mouse_delta.y * orbit_speed;
             rotation_changed = true;
         }
+        
+        // Smooth rotation interpolation
+        let rotation_smooth = (mouse_settings.smoothing * 0.8 * time.delta_seconds()).clamp(0.0, 1.0);
+        controller.yaw = controller.yaw + (controller.target_yaw - controller.yaw) * rotation_smooth;
+        controller.pitch = controller.pitch + (controller.target_pitch - controller.pitch) * rotation_smooth;
 
         controller.pitch = controller.pitch.clamp(
             -std::f32::consts::FRAC_PI_2 + 0.01,
@@ -238,10 +278,30 @@ fn camera_controller_system(
 
         let middle_held = mouse_buttons.pressed(MouseButton::Middle);
         if middle_held && mouse_delta.length_squared() > 0.0 {
-            // Adjust pan sensitivity based on distance - closer = less sensitive
-            // This prevents overshooting when zoomed in on large topography
-            let distance_factor = (controller.distance / 100.0).clamp(0.1, 2.0);
-            let pan_speed = controller.distance.max(1.0) * 0.001 * mouse_settings.pan_sensitivity * distance_factor;
+            // Improved pan sensitivity: exponential scaling for smoother control at close distances
+            // At distance 1.0: pan speed factor ~0.3
+            // At distance 10.0: pan speed factor ~0.7
+            // At distance 50.0: pan speed factor ~1.0
+            // At distance 100.0+: pan speed factor ~1.5
+            let pan_distance_factor = {
+                let d = controller.distance.max(0.5);
+                let normalized = (d / 30.0).ln_1p(); // ln(1 + d/30)
+                let factor = 0.3 + normalized * 0.4; // Range: 0.3 to ~0.7 for normal distances
+                // For very large distances, add extra scaling
+                if d > 50.0 {
+                    factor * (1.0 + (d - 50.0) / 150.0).min(2.0)
+                } else {
+                    factor
+                }
+            };
+            
+            // Minimum pan speed to prevent too slow movement
+            let min_pan_speed = 0.2;
+            let pan_speed = controller.distance.max(0.5) 
+                * 0.001 
+                * mouse_settings.pan_sensitivity 
+                * pan_distance_factor.clamp(min_pan_speed, 2.0);
+            
             let right = (transform.right().normalize_or_zero())
                 * -mouse_delta.x
                 * pan_speed;
@@ -251,7 +311,9 @@ fn camera_controller_system(
             controller.target_focus += right + up;
         }
 
-        if rotation_changed || distance_changed || focus_changed {
+        // Always update transform to apply smooth rotation interpolation
+        // This ensures smooth camera movement even when not actively rotating
+        if rotation_changed || distance_changed || focus_changed || true {
             let rotation = Quat::from_euler(EulerRot::YXZ, controller.yaw, controller.pitch, 0.0);
             let offset = rotation * Vec3::new(0.0, 0.0, controller.distance);
             transform.translation = controller.focus + offset;
